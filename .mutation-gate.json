@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "receipts_dir": ".mutation-receipts",
+  "base_ref": "origin/main",
+  "reuse_commands": [
+    "python3 scripts/mutation_gate.py"
+  ],
+  "full_measure_env": "MUTATION_IGNORE_RECEIPT",
+  "note": "Scope is the package mutmut mutates (setup.cfg paths_to_mutate). A slice is one source file bound to the tests selected for it, the mutmut declaration, the test selector and the measurement tooling, so an unchanged file reuses its green receipt and a changed test forces a re-measure.",
+  "scope": {
+    "include": [
+      "src/mcp_broker/**/*.py"
+    ],
+    "exclude": [
+      "src/mcp_broker/config_keys.py"
+    ]
+  }
+}

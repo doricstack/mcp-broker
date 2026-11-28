@@ -125,6 +125,45 @@ mutants/
 var/quality/mutation_stats.json
 ```
 
+## Per-slice receipts (`make mutation-gate`)
+
+`make mutation` and `make mutation-linux` measure what they are told to measure
+and keep no record of why. The per-slice gate keeps one. A slice is one changed
+module, bound to the tests the repo's own selector routes it to, the mutmut
+declaration in `setup.cfg`, the test selector, the lockfile and the tooling that
+scores it. A slice proved green and unchanged since is reused, and only the
+slices whose fingerprint moved are measured again:
+
+```bash
+make mutation-gate
+```
+
+The gate plans the run with the shared receipt store
+(`~/.llm-shared/scripts/mutation_receipts.py`) before measuring, records each
+measured slice, and writes a verdict for HEAD over the full expected set. The PR
+guard reads `.mutation-receipts/last-verdict.json`; that directory is gitignored
+runtime state. `.mutation-gate.json` names the store, the base ref, the reuse
+command and the mutation scope; `reuse_commands` names the script itself
+(`python3 scripts/mutation_gate.py`), which is the command the reuse guard
+recognizes.
+
+To measure every slice again, green ones included:
+
+```bash
+MUTATION_IGNORE_RECEIPT=1 make mutation-gate
+```
+
+An empty expected set - no changed module under the mutmut roots - is stated
+rather than passed over silently: the verdict still runs, and it passes only
+when the store finds nothing changed inside the contract's scope. A changed
+source that no slice names fails it as `uncovered`. A module whose run generates
+no mutant is recorded `empty` with the reason, and the verdict counts it
+separately. A survivor, a not-run status or a `no_tests` status fails the slice
+and the verdict.
+
+`make mutation` and `make mutation-linux` are unchanged and remain the release
+path; the gate is an additional entry point over the same scoped measurement.
+
 ## Public Repo Policy
 
 The public repo should include:

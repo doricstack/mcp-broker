@@ -1,4 +1,5 @@
 from pathlib import Path
+import json
 import os
 import re
 import subprocess
@@ -260,6 +261,44 @@ def test_mutation_carveout_registry_records_config_keys_tool_incompatibility() -
     assert "Approved 2026-09-05" in registry
 
 
+def test_the_active_carveout_excludes_config_keys_from_the_mutation_scope() -> None:
+    """The registry's own parser is what the gate and the Makefile both read."""
+    from mcp_broker.mutation_scope import load_whole_file_carveouts
+
+    carveouts = load_whole_file_carveouts(
+        ROOT / "docs" / "mutation-carveouts.md", repo_root=ROOT
+    )
+
+    assert Path("src/mcp_broker/config_keys.py") in carveouts
+    assert len(carveouts) == 1, (
+        "a second whole-file exemption means a second engine limitation; each one "
+        "needs its own evidence and review"
+    )
+
+
+def test_the_real_contract_and_registry_name_the_same_exempt_files() -> None:
+    """Two consumers read this pair and neither reads the other, so this pins both."""
+    from mcp_broker.mutation_scope import (
+        check_contract_agreement,
+        load_mutation_roots,
+        load_whole_file_carveouts,
+        select_all_mutation_paths,
+    )
+
+    carveouts = load_whole_file_carveouts(
+        ROOT / "docs" / "mutation-carveouts.md", repo_root=ROOT
+    )
+    roots = load_mutation_roots(ROOT / "setup.cfg")
+    universe = {
+        path.as_posix()
+        for path in select_all_mutation_paths(ROOT, mutation_roots=roots)
+    }
+
+    check_contract_agreement(ROOT, carveouts, universe=universe)
+    contract = json.loads((ROOT / ".mutation-gate.json").read_text(encoding="utf-8"))
+    assert contract["scope"]["exclude"] == ["src/mcp_broker/config_keys.py"]
+
+
 def test_mutation_carveout_registry_records_daemon_class_method_limit() -> None:
     registry = (ROOT / "docs" / "mutation-carveouts.md").read_text(encoding="utf-8")
 
@@ -270,7 +309,6 @@ def test_mutation_carveout_registry_records_daemon_class_method_limit() -> None:
     daemon_rows = [line for line in registry.splitlines() if "| `src/mcp_broker/daemon.py` |" in line]
     assert daemon_rows
     assert all(row.startswith("> |") for row in daemon_rows)
-    assert "No active exemptions" in registry
     assert "source or mutmut version drift invalidates this approval" in registry
 
 

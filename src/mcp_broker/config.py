@@ -15,6 +15,8 @@ from mcp_broker import config_modes
 from mcp_broker.config_keys import (
     BROKER_KEYS,
     ENV_NAME_PATTERN,
+    BROKER_OWNED_HEADER_NAMES,
+    HTTP_HEADER_NAME_PATTERN,
     META_NAME_PATTERN,
     PROFILE_KEYS,
     REMOTE_AUTH_KEYS,
@@ -230,6 +232,7 @@ class UpstreamConfig:
     tool_prefix: str | None = None
     env: dict[str, str] = field(default_factory=dict)
     env_files: dict[str, Path] = field(default_factory=dict)
+    http_headers: dict[str, str] = field(default_factory=dict)
     session_env: dict[str, str] = field(default_factory=dict)
     request_meta: dict[str, str] = field(default_factory=dict)
     forward_request_meta: tuple[str, ...] = ()
@@ -301,6 +304,12 @@ class UpstreamConfig:
             request_meta=_parse_request_meta(
                 f"upstreams.{name}.request_meta",
                 data.get("request_meta", {}),
+                configured_env_names=set(env) | set(env_files),
+            ),
+            http_headers=_parse_http_headers(
+                f"upstreams.{name}.http_headers",
+                data.get("http_headers", {}),
+                transport=transport,
                 configured_env_names=set(env) | set(env_files),
             ),
             purpose=str(data.get("purpose", "")),
@@ -482,6 +491,50 @@ def _parse_optional_env_name(path: str, value: Any) -> str | None:
     if not isinstance(value, str) or not ENV_NAME_PATTERN.match(value):
         raise ValueError(f"{path} must name a host environment variable")
     return value
+
+
+def _parse_http_headers(
+    path: str,
+    value: Any,
+    *,
+    transport: str,
+    configured_env_names: set[str],
+) -> dict[str, str]:
+    """Header name to env or env_files target, for an HTTP upstream.
+
+    The value is never in the config: the header's value is read from the
+    upstream's own env at request time, so an Access client secret stays in the
+    secret store. `env` and `env_files` already deliver a value to an HTTP
+    upstream, but a header needs it in the request rather than in the process.
+    """
+    if not isinstance(value, dict):
+        raise ValueError(f"{path} must be a mapping")
+    if not value:
+        return {}
+    if transport not in {"http", "sse"}:
+        raise ValueError(f"{path} requires an HTTP transport")
+    parsed: dict[str, str] = {}
+    spellings: dict[str, str] = {}
+    for header_name, source_name in value.items():
+        if not isinstance(header_name, str) or not HTTP_HEADER_NAME_PATTERN.fullmatch(header_name):
+            raise ValueError(f"{path} keys must be HTTP header names")
+        lowered = header_name.lower()
+        if lowered in spellings:
+            raise ValueError(
+                f"{path}.{header_name} and {spellings[lowered]} differ only in case; "
+                "one header name cannot be spelled twice"
+            )
+        spellings[lowered] = header_name
+        if lowered in BROKER_OWNED_HEADER_NAMES:
+            raise ValueError(
+                f"{path}.{header_name} frames the request and is set by the broker"
+            )
+        if not isinstance(source_name, str) or not ENV_NAME_PATTERN.fullmatch(source_name):
+            raise ValueError(f"{path}.{header_name} must name a configured environment variable")
+        if source_name not in configured_env_names:
+            raise ValueError(f"{path}.{header_name} must reference env or env_files")
+        parsed[header_name] = source_name
+    return parsed
 
 
 def _parse_upstream_environment(

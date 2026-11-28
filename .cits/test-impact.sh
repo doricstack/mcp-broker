@@ -47,7 +47,7 @@ case "$tier" in
         --root "$repo" \
         --tier "$tier" \
         --base "${base:-origin/main}"
-    )"
+    )" || exit $?
     standard_tests=()
     live_tests=()
     selected_count=0
@@ -69,6 +69,22 @@ case "$tier" in
       fi
     done <<< "$selection"
     if [ "$selected_count" -eq 0 ]; then
+      # Nothing changed is not a failure: an empty tree should leave the gate
+      # green. A change that selects nothing is the failure this check exists
+      # for, and it names the change set that produced it.
+      if [ -n "${CITS_CHANGED_FILES+x}" ]; then
+        changes="$CITS_CHANGED_FILES"
+      else
+        case "$tier" in
+          commit) changes="$(git -C "$repo" diff --cached --name-only HEAD)" ;;
+          *) changes="$(git -C "$repo" diff --name-only "${base:-origin/main}...HEAD")" ;;
+        esac
+      fi
+      if [ -z "$changes" ]; then
+        printf '=== mcp-broker CITS override (tier=%s%s) ===\n' "$tier" "${base:+, base=$base}"
+        printf '  - nothing affected -> no tests to run\n'
+        exit 0
+      fi
       printf 'test-impact: selector returned zero tests\n' >&2
       exit 2
     fi
@@ -103,7 +119,7 @@ if [ "$tier" = "ci" ]; then
   printf '  $ make %s\n' "${command[*]:1}"
 else
   if [ "$standard_count" -gt 0 ]; then
-    printf '  $ make test PYTEST_ARGS=<%s selected files>\n' "$standard_count"
+    printf '  $ make test-full PYTEST_ARGS=<%s selected files>\n' "$standard_count"
   fi
   if [ "$live_count" -gt 0 ]; then
     printf '  $ make test-live-targeted PYTEST_ARGS=<%s selected files>\n' "$live_count"
@@ -124,7 +140,9 @@ if [ "$tier" = "ci" ]; then
   exec "${command[@]}"
 fi
 if [ "$standard_count" -gt 0 ]; then
-  make test "PYTEST_ARGS=$standard_pytest_args"
+  # test-full, not test: test is this selector, and calling it here would
+  # select again from inside the selected run.
+  make test-full "PYTEST_ARGS=$standard_pytest_args"
 fi
 if [ "$live_count" -gt 0 ]; then
   exec make test-live-targeted "PYTEST_ARGS=$live_pytest_args"

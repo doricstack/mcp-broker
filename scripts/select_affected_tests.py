@@ -200,8 +200,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         changed = changed_files(root, args.tier, args.base)
         if not changed:
-            sys.stderr.write("no changed files in CITS scope\n")
-            return 2
+            # An empty change set has nothing to miss, so it is not a failure.
+            # A change set that selects no test is, and the caller says so.
+            return 0
         selected, unmapped = select_affected_tests(root, changed)
     except (OSError, RuntimeError, ValueError, json.JSONDecodeError) as exc:
         sys.stderr.write(f"affected test selection failed: {exc}\n")

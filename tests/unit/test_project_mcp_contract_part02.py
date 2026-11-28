@@ -499,7 +499,11 @@ def test_project_mcp_import_reports_later_invalid_servers_after_first_invalid(
 def test_project_mcp_header_parser_rejects_programmatic_non_string_keys() -> None:
     from mcp_broker.project_mcp import _parse_header_mapping
 
-    assert _parse_header_mapping({42: "TOKEN"}) == ({}, "header keys must be strings")
+    assert _parse_header_mapping({42: "TOKEN"}) == (
+        {},
+        {},
+        "header keys must be strings",
+    )
 
 def test_project_mcp_env_parser_accepts_common_env_reference_forms() -> None:
     from mcp_broker.project_mcp import _parse_env_mapping
@@ -549,7 +553,7 @@ def test_project_mcp_env_parser_rejects_invalid_target_names() -> None:
 def test_project_mcp_header_parser_normalizes_header_names() -> None:
     from mcp_broker.project_mcp import _parse_header_mapping
 
-    parsed, error = _parse_header_mapping(
+    parsed, forwarded, error = _parse_header_mapping(
         {
             "Authorization": "AUTH_TOKEN",
             "x-api-key": "${API_KEY_TOKEN}",
@@ -565,13 +569,189 @@ def test_project_mcp_header_parser_normalizes_header_names() -> None:
         "X_TRACE_ID": "TRACE_TOKEN",
         "HEADER": "FALLBACK_HEADER_TOKEN",
     }
+    # The original spelling is what the server matches, and Authorization stays
+    # on the env (bearer) path rather than becoming a configured header. `!!!`
+    # is an RFC 7230 token, so it is a header the broker can send.
+    assert forwarded == {
+        "x-api-key": "X_API_KEY",
+        "X-Trace-Id": "X_TRACE_ID",
+        "!!!": "HEADER",
+    }
 
 def test_project_mcp_header_parser_rejects_literal_header_values() -> None:
     from mcp_broker.project_mcp import _parse_header_mapping
 
     assert _parse_header_mapping({"Authorization": "Bearer literal-secret"}) == (
         {},
+        {},
         "headers.Authorization must reference an environment variable",
+    )
+
+
+def test_project_mcp_http_import_forwards_a_non_authorization_header() -> None:
+    """The env target alone never reached the wire; http_headers is what does."""
+    from mcp_broker.project_mcp import _http_server_to_upstream
+
+    upstream, error = _http_server_to_upstream(
+        "remote-tool",
+        {
+            "url": "https://example.invalid/mcp",
+            "headers": {
+                "Authorization": "${AUTH_TOKEN}",
+                "X-API-Key": "${SERVICE_KEY}",
+            },
+        },
+        ["manual-test"],
+    )
+
+    assert error is None
+    assert upstream["http_headers"] == {"X-API-Key": "X_API_KEY"}
+    assert upstream["env"] == {
+        "AUTHORIZATION": "AUTH_TOKEN",
+        "X_API_KEY": "SERVICE_KEY",
+    }
+
+
+def test_project_mcp_import_never_forwards_a_broker_owned_header() -> None:
+    """Forwarding one would make the generated config refuse to load."""
+    from mcp_broker.project_mcp import _http_server_to_upstream
+
+    upstream, error = _http_server_to_upstream(
+        "remote-tool",
+        {
+            "url": "https://example.invalid/mcp",
+            "headers": {
+                "Host": "${HOST_TOKEN}",
+                "Mcp-Session-Id": "${SESSION_TOKEN}",
+                "Content-Type": "${BODY_TOKEN}",
+                "Accept": "${ACCEPT_TOKEN}",
+                "Accept-Encoding": "${ENCODING_TOKEN}",
+                "X-API-Key": "${SERVICE_KEY}",
+            },
+        },
+        ["manual-test"],
+    )
+
+    assert error is None
+    assert upstream["http_headers"] == {"X-API-Key": "X_API_KEY"}
+    # The dropped names write no env target at all: it would be read by
+    # nothing, and a target ending in _TOKEN would become the bearer.
+    assert upstream["env"] == {"X_API_KEY": "SERVICE_KEY"}
+
+
+def test_project_mcp_import_refuses_a_literal_prefix_it_cannot_carry() -> None:
+    """`Bearer ${T}` is a header value the config cannot express."""
+    from mcp_broker.project_mcp import _parse_header_mapping
+
+    assert _parse_header_mapping({"X-Api-Auth": "Bearer ${API_TOKEN}"}) == (
+        {},
+        {},
+        "headers.X-Api-Auth has a literal prefix; a configured header carries only "
+        "the value of the variable it names",
+    )
+
+
+def test_project_mcp_import_keeps_an_authorization_prefix_on_the_env_path() -> None:
+    """AUTHORIZATION is the bearer value, so its prefix is already handled there."""
+    from mcp_broker.project_mcp import _parse_header_mapping
+
+    env, forwarded, error = _parse_header_mapping(
+        {"Authorization": "Bearer ${AUTH_TOKEN}"}
+    )
+
+    assert error is None
+    assert forwarded == {}
+    assert env == {"AUTHORIZATION": "AUTH_TOKEN"}
+
+
+def test_project_mcp_import_refuses_a_non_bearer_authorization_scheme() -> None:
+    """The bearer path always writes `Bearer <value>`, so `Basic` would be lost."""
+    from mcp_broker.project_mcp import _parse_header_mapping
+
+    assert _parse_header_mapping({"Authorization": "Basic ${B64}"}) == (
+        {},
+        {},
+        "headers.Authorization has a literal prefix; a configured header carries only "
+        "the value of the variable it names",
+    )
+
+
+def test_project_mcp_import_refuses_two_spellings_even_of_a_lost_name() -> None:
+    """One name is one header, whether or not the broker would send it."""
+    from mcp_broker.project_mcp import _parse_header_mapping
+
+    assert _parse_header_mapping({"Host": "${H1}", "host": "${H2}"}) == (
+        {},
+        {},
+        "headers.host and Host differ only in case; one header name cannot be "
+        "spelled twice",
+    )
+
+
+def test_project_mcp_import_drops_the_dangerous_token_target() -> None:
+    """A dropped name ending in _TOKEN would be read as the bearer and sent."""
+    from mcp_broker.project_mcp import _http_server_to_upstream
+
+    upstream, error = _http_server_to_upstream(
+        "remote-tool",
+        {
+            "url": "https://example.invalid/mcp",
+            "headers": {"Bad Token": "${ACCESS_SECRET}"},
+        },
+        ["manual-test"],
+    )
+
+    assert error is None
+    assert "http_headers" not in upstream
+    assert "env" not in upstream
+
+
+def test_project_mcp_import_keeps_a_forwarded_header_a_dropped_name_collides_with() -> None:
+    """`X A Key` cannot be sent, so it must not overwrite `X-A-Key`'s target."""
+    from mcp_broker.project_mcp import _parse_header_mapping
+
+    env, forwarded, error = _parse_header_mapping(
+        {"X-A-Key": "${K1}", "X A Key": "${K2}"}
+    )
+
+    assert error is None
+    assert forwarded == {"X-A-Key": "X_A_KEY"}
+    assert env == {"X_A_KEY": "K1"}
+
+
+def test_project_mcp_import_refuses_a_header_name_no_env_can_carry() -> None:
+    """The derived target would be refused by the config, so the import stops."""
+    from mcp_broker.project_mcp import _parse_header_mapping
+
+    assert _parse_header_mapping({"2FA-Token": "${T}"}) == (
+        {},
+        {},
+        "headers.2FA-Token cannot be mapped to an environment variable: 2FA_TOKEN "
+        "does not start with a letter or underscore",
+    )
+
+
+def test_project_mcp_import_refuses_two_spellings_of_one_header() -> None:
+    """One name spelled twice reaches the wire once: urllib capitalizes both."""
+    from mcp_broker.project_mcp import _parse_header_mapping
+
+    assert _parse_header_mapping({"X-Api-Key": "${K1}", "x-api-key": "${K2}"}) == (
+        {},
+        {},
+        "headers.x-api-key and X-Api-Key differ only in case; one header name "
+        "cannot be spelled twice",
+    )
+
+
+def test_project_mcp_import_refuses_two_headers_on_one_env_target() -> None:
+    """Both would read the same target, so one header would carry the other's value."""
+    from mcp_broker.project_mcp import _parse_header_mapping
+
+    assert _parse_header_mapping({"X-A-Key": "${K1}", "X_A_Key": "${K2}"}) == (
+        {},
+        {},
+        "headers.X_A_Key resolves to X_A_KEY, which another header already uses "
+        "for a different variable",
     )
 
 def test_project_mcp_import_extracts_bare_environment_source(tmp_path: Path) -> None:

@@ -1,11 +1,16 @@
 # Mutation carve-outs
 
-No active exemptions. All prior records below are historical or pending review.
-Their original hashes and measurements are retained; none establishes approval
-for the current source and pinned mutation engine. Both mutation consumers ignore
-blockquoted records, so these entries neither exclude files nor excuse survivors.
-A new exemption requires fresh evidence and independent review before it becomes
-an active table row. No mutation certification is claimed by this reconciliation.
+One active exemption, in the table below. Everything under Historical and
+pending evidence is blockquoted: its original hash and measurement are kept, but
+both mutation consumers ignore it, so those records neither exclude a file nor
+excuse a survivor. A new exemption requires fresh evidence and independent
+review before it becomes an active table row.
+
+## Active exemptions
+
+| file | line range | reason class | tool signature | explanation | advisor sign-off |
+|---|---|---|---|---|---|
+| `src/mcp_broker/config_keys.py` | whole file | tool-incompatible, module-scope constants with no callable | mutmut 3.7.0; SHA-256 `21d6727707d8fe905b79e798d909f287ed90f4f4f87be33bb6262b20ec5acdc3` | The module defines no function and no class: it holds regex patterns, frozensets and constant assignments only. mutmut 3.7.0 pools a mutation by its containing top-level function and never writes a module-level one (`group_by_top_level_node` keeps only mutations under a `cst.FunctionDef`), so a slice over this file generates 177 mutations and writes zero of them; the run stops with "could not find any test case for any mutant" after the selected tests pass. The constants stay asserted through the config, schema and HTTP header tests that consume them. | Approved 2026-11-28 by independent mutation review against the hash and engine above; source or engine version drift invalidates it. |
 
 ## Historical and pending evidence
 

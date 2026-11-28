@@ -325,8 +325,14 @@ def test_the_real_registry_parses_and_binds_to_real_files():
     root = Path(__file__).resolve().parents[2]
     registry = root / "docs" / "mutation-carveouts.md"
     assert "> | `src/mcp_broker/daemon.py` |" in registry.read_text(encoding="utf-8")
-    assert parse_registry(registry) == []
-    assert load_whole_file_carveouts(registry) == set()
+    rows = parse_registry(registry)
+    # One active row: the module the engine cannot mutate at all. It excuses no
+    # survivor (it is not an equivalence claim); it only leaves the expected set.
+    assert [row.source_path for row in rows] == ["src/mcp_broker/config_keys.py"]
+    assert rows[0].is_equivalence is False
+    assert load_whole_file_carveouts(registry, repo_root=root) == {
+        Path("src/mcp_broker/config_keys.py")
+    }
 
 
 def test_parse_registry_accepts_a_row_without_a_trailing_pipe(tmp_path: Path):

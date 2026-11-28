@@ -478,10 +478,16 @@ make windows-uninstall WINDOWS_APPLY=1
 
 ## Test and release gates
 
-Run all test tiers:
+Run the tests this change affects:
 
 ```bash
 make test
+```
+
+Run all test tiers:
+
+```bash
+make test-full
 ```
 
 Run the public quality gate:
@@ -547,6 +553,8 @@ worktree-specific config and refuses unknown existing hooks or common
 make setup
 make config-init
 make test
+make test-full
+make test-impacted
 make test-unit
 make test-journey
 make test-live

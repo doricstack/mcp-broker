@@ -189,37 +189,39 @@ def _header(headers: dict[str, str], name: str) -> str:
             return value
     raise KeyError(name)
 
-def test_http_upstream_http_post_forwards_timeout_to_attempt(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_http_upstream_http_post_forwards_timeout_to_attempt() -> None:
     from mcp_broker.config import UpstreamConfig
     from mcp_broker.upstream_http import HttpUpstreamClient
-    from mcp_broker import upstream_http
+
+    calls: list[int] = []
+
+    class FineResponse:
+        status = 200
+        headers: dict[str, str] = {}
+
+        def __enter__(self) -> "FineResponse":
+            return self
+
+        def __exit__(self, *_exc_info: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return b"{}"
+
+    def open_request(request: urllib.request.Request, *, timeout: int) -> FineResponse:
+        calls.append(timeout)
+        return FineResponse()
 
     client = HttpUpstreamClient(
         UpstreamConfig(name="remote", command="https://example.invalid/mcp", transport="http"),
         environ={},
+        open_request=open_request,
     )
-    calls: list[int] = []
-
-    def http_post_once(
-        payload: dict[str, Any],
-        *,
-        timeout_seconds: int,
-    ) -> upstream_http._HttpResponse:
-        assert payload == {"jsonrpc": "2.0", "id": 0, "method": "tools/list"}
-        calls.append(timeout_seconds)
-        return upstream_http._HttpResponse(status=200, content_type="application/json", body=b"{}")
-
-    monkeypatch.setattr(client, "_http_post_once", http_post_once)
-
     client._http_post({"jsonrpc": "2.0", "id": 0, "method": "tools/list"}, timeout_seconds=59)
 
     assert calls == [59]
 
-def test_http_post_once_builds_exact_request_and_response(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_http_post_once_builds_exact_request_and_response() -> None:
     from mcp_broker.config import UpstreamConfig
     from mcp_broker.protocol import SUPPORTED_PROTOCOL_VERSIONS
     from mcp_broker.upstream_http import HttpUpstreamClient
@@ -253,8 +255,6 @@ def test_http_post_once_builds_exact_request_and_response(
         captured["timeout"] = timeout
         return FakeResponse()
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
-
     client = HttpUpstreamClient(
         UpstreamConfig(
             name="remote",
@@ -263,6 +263,7 @@ def test_http_post_once_builds_exact_request_and_response(
             env={"REMOTE_TOKEN": "UNIT_REMOTE_TOKEN"},
         ),
         environ={"UNIT_REMOTE_TOKEN": "token-value"},
+        open_request=fake_urlopen,
     )
     response = client._http_post_once(
         {"jsonrpc": "2.0", "id": 0, "method": "tools/list"},
@@ -287,9 +288,7 @@ def test_http_post_once_builds_exact_request_and_response(
     assert response.body == b'{"jsonrpc":"2.0","id":0,"result":{"ok":true}}'
     assert client._session_id == "remote-session"
 
-def test_http_post_once_defaults_missing_content_type_to_empty_string(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_http_post_once_defaults_missing_content_type_to_empty_string() -> None:
     from mcp_broker.config import UpstreamConfig
     from mcp_broker.upstream_http import HttpUpstreamClient
 
@@ -310,11 +309,10 @@ def test_http_post_once_defaults_missing_content_type_to_empty_string(
         def read(self) -> bytes:
             return b"{}"
 
-    monkeypatch.setattr(urllib.request, "urlopen", lambda *_args, **_kwargs: FakeResponse())
-
     client = HttpUpstreamClient(
         UpstreamConfig(name="remote", command="https://example.invalid/mcp", transport="http"),
         environ={},
+        open_request=lambda *_args, **_kwargs: FakeResponse(),
     )
 
     response = client._http_post_once(
@@ -324,9 +322,7 @@ def test_http_post_once_defaults_missing_content_type_to_empty_string(
 
     assert response.content_type == ""
 
-def test_http_post_once_closes_http_error_and_reports_status(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_http_post_once_closes_http_error_and_reports_status() -> None:
     from mcp_broker.config import UpstreamConfig
     from mcp_broker import upstream_http
     from mcp_broker.upstream_http import HttpUpstreamClient, HttpUpstreamError
@@ -347,11 +343,10 @@ def test_http_post_once_closes_http_error_and_reports_status(
             None,
         )
 
-    monkeypatch.setattr(upstream_http.urllib.request, "urlopen", fail_http)
-
     client = HttpUpstreamClient(
         UpstreamConfig(name="remote-repo", command="https://example.invalid/mcp", transport="http"),
         environ={},
+        open_request=fail_http,
     )
 
     with pytest.raises(
@@ -589,11 +584,13 @@ def test_http_upstream_bearer_token_sources_are_exact() -> None:
         environ={},
     )
 
-    assert bearer._bearer_token() == "direct-token"
-    assert raw_authorization._bearer_token() == "raw-token"
-    assert token._bearer_token() == "token-value"
-    assert access_token._bearer_token() == "access-token-value"
-    assert no_token._bearer_token() is None
+    # Asserted through the headers the request carries, which is the contract:
+    # the token function is private and its signature may move.
+    assert bearer._headers()["Authorization"] == "Bearer direct-token"
+    assert raw_authorization._headers()["Authorization"] == "Bearer raw-token"
+    assert token._headers()["Authorization"] == "Bearer token-value"
+    assert access_token._headers()["Authorization"] == "Bearer access-token-value"
+    assert "Authorization" not in no_token._headers()
 
 def test_http_upstream_jsonrpc_payload_contract() -> None:
     from mcp_broker.config import UpstreamConfig
@@ -646,36 +643,81 @@ def test_http_upstream_result_validation_rejects_missing_result_and_id_mismatch(
         )
 
 @pytest.mark.error_simulation
-def test_http_upstream_maps_urlopen_timeout_and_url_errors(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_http_upstream_maps_urlopen_timeout_and_url_errors() -> None:
     from mcp_broker.config import UpstreamConfig
     from mcp_broker import upstream_http
     from mcp_broker.upstream_http import HttpUpstreamClient, HttpUpstreamError, HttpUpstreamTimeout
 
-    client = HttpUpstreamClient(
-        UpstreamConfig(name="remote-repo", command="https://example.invalid/mcp", transport="http"),
-        environ={},
-    )
+    def client_raising(raised: BaseException) -> HttpUpstreamClient:
+        def open_request(*_args: object, **_kwargs: object) -> None:
+            raise raised
+
+        return HttpUpstreamClient(
+            UpstreamConfig(
+                name="remote-repo", command="https://example.invalid/mcp", transport="http"
+            ),
+            environ={},
+            open_request=open_request,
+        )
 
     for raised in (
         TimeoutError("slow"),
         upstream_http.urllib.error.URLError(TimeoutError("slow")),
     ):
-        monkeypatch.setattr(
-            upstream_http.urllib.request,
-            "urlopen",
-            lambda *_args, **_kwargs: (_ for _ in ()).throw(raised),
-        )
         with pytest.raises(HttpUpstreamTimeout, match="upstream timed out: remote-repo"):
-            client._http_post({"jsonrpc": "2.0", "id": 0, "method": "tools/list"}, timeout_seconds=1)
+            client_raising(raised)._http_post(
+                {"jsonrpc": "2.0", "id": 0, "method": "tools/list"}, timeout_seconds=1
+            )
 
-    monkeypatch.setattr(
-        upstream_http.urllib.request,
-        "urlopen",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            upstream_http.urllib.error.URLError("dns failed")
-        ),
-    )
     with pytest.raises(HttpUpstreamError, match="dns failed"):
-        client._http_post({"jsonrpc": "2.0", "id": 0, "method": "tools/list"}, timeout_seconds=1)
+        client_raising(upstream_http.urllib.error.URLError("dns failed"))._http_post(
+            {"jsonrpc": "2.0", "id": 0, "method": "tools/list"}, timeout_seconds=1
+        )
+
+
+def test_open_passes_the_callers_timeout_to_the_opener() -> None:
+    """The only behaviour `_open` has is forwarding; a dropped or None timeout
+    makes every call wait on the socket default instead of the configured one."""
+    import urllib.request
+
+    from mcp_broker.upstream_http import _open
+
+    class RecordingOpener:
+        def __init__(self) -> None:
+            self.calls: list[tuple[urllib.request.Request, int]] = []
+
+        def open(self, request: urllib.request.Request, *, timeout: int) -> object:
+            self.calls.append((request, timeout))
+            return object()
+
+    opener = RecordingOpener()
+    request = urllib.request.Request("https://example.invalid/mcp", method="POST")
+
+    response = _open(request, timeout=7, opener=opener)
+
+    assert response is not None
+    assert opener.calls == [(request, 7)]
+
+
+def test_open_defaults_to_the_module_opener() -> None:
+    """With no opener passed, `_open` sends the request through its own.
+
+    What that opener does with a redirect is pinned at the client level; the
+    claim here is only that the default path reaches the server with no opener
+    handed in.
+    """
+    import urllib.request
+
+    from mcp_broker.upstream_http import _open
+
+    with FakeMcpHttpServer() as server:
+        body = json.dumps(
+            {"jsonrpc": "2.0", "id": 0, "method": "tools/call", "params": {}},
+        ).encode()
+        request = urllib.request.Request(server.url, data=body, method="POST")
+
+        response = _open(request, timeout=2)
+        response.close()
+
+    assert server.records, "the default opener sent nothing"
+

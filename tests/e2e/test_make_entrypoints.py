@@ -166,8 +166,8 @@ def test_makefile_is_split_by_command_family() -> None:
 @pytest.mark.parametrize(
     ("tier", "expected_command"),
     [
-        ("commit", "make test PYTEST_ARGS="),
-        ("push", "make test PYTEST_ARGS="),
+        ("commit", "make test-full PYTEST_ARGS="),
+        ("push", "make test-full PYTEST_ARGS="),
         ("ci", "make quality-gate"),
     ],
 )
@@ -219,8 +219,8 @@ def test_cits_repo_override_keeps_test_execution_make_backed(
 @pytest.mark.parametrize(
     ("changed", "expected", "absent"),
     [
-        ("tests/unit/test_schema_contract.py", "make test PYTEST_ARGS=", "make test-live-targeted"),
-        ("tests/live/test_broker_daemon_socket.py", "make test-live-targeted PYTEST_ARGS=", "make test PYTEST_ARGS="),
+        ("tests/unit/test_schema_contract.py", "make test-full PYTEST_ARGS=", "make test-live-targeted"),
+        ("tests/live/test_broker_daemon_socket.py", "make test-live-targeted PYTEST_ARGS=", "make test-full PYTEST_ARGS="),
     ],
 )
 def test_cits_repo_override_handles_single_tier_selection(
@@ -255,6 +255,37 @@ def test_cits_repo_override_handles_single_tier_selection(
     assert absent not in result.stdout
 
 
+def _run_override(tier: str, changed: str | None) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    if changed is None:
+        env.pop("CITS_CHANGED_FILES", None)
+    else:
+        env["CITS_CHANGED_FILES"] = changed
+    return subprocess.run(
+        [
+            str(ROOT / ".cits" / "test-impact.sh"),
+            "--tier", tier,
+            "--repo", str(ROOT),
+            "--base", "origin/main",
+            "--dry-run",
+        ],
+        cwd=ROOT,
+        check=False,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+
+
+def test_cits_repo_override_leaves_an_unchanged_tree_green() -> None:
+    """An empty change set runs nothing and passes; only a missed change fails."""
+    result = _run_override("push", "")
+
+    assert result.returncode == 0, result.stderr
+    assert "nothing affected -> no tests to run" in result.stdout
+
+
 def test_cits_repo_override_summarizes_selected_paths() -> None:
     env = os.environ.copy()
     env["CITS_CHANGED_FILES"] = "src/mcp_broker/daemon.py"
@@ -279,7 +310,7 @@ def test_cits_repo_override_summarizes_selected_paths() -> None:
     )
 
     assert result.returncode == 0, result.stderr
-    assert "make test PYTEST_ARGS=<" in result.stdout
+    assert "make test-full PYTEST_ARGS=<" in result.stdout
     assert "tests/unit/test_daemon" not in result.stdout
 
 
@@ -678,7 +709,7 @@ def test_make_test_gates_use_parallel_workers_and_fanout() -> None:
     assert "PYTEST_XDIST_DIST=loadfile" in makefile
     assert "TEST_RUNTIME_ROOT ?= $(ROOT)/var/test-runtime" in makefile
 
-    test_section = makefile.split("test: $(TEST_DEPS) ## Run all test tiers in parallel", maxsplit=1)[1].split(
+    test_section = makefile.split("test-full: $(TEST_DEPS) ## Run all test tiers in parallel (the whole suite)", maxsplit=1)[1].split(
         "_test-targeted:",
         maxsplit=1,
     )[0]
@@ -717,7 +748,7 @@ def test_make_test_gates_use_parallel_workers_and_fanout() -> None:
 
 def test_targeted_test_gate_labels_and_summarizes_only_selected_tests() -> None:
     makefile = read_combined_makefiles(ROOT)
-    test_section = makefile.split("test: $(TEST_DEPS) ## Run all test tiers in parallel", maxsplit=1)[1].split(
+    test_section = makefile.split("test-full: $(TEST_DEPS) ## Run all test tiers in parallel (the whole suite)", maxsplit=1)[1].split(
         "_test-targeted:", maxsplit=1
     )[0]
 
@@ -784,7 +815,7 @@ def test_make_parallel_gates_report_child_and_total_elapsed_time() -> None:
     assert "end %s at %s elapsed=%s elapsed_seconds=%s status=%s" in makefile
 
     for label in [
-        "test: total",
+        "test-full: total",
         "test: targeted tests",
         "test: all tiers",
         "test child: unit",

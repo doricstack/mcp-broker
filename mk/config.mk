@@ -284,6 +284,8 @@ BROKER_WAIT_SECONDS ?= 10
 MUTATION_MAX_CHILDREN ?= $(if $(filter Darwin,$(UNAME_S)),1,$(LOCAL_CPU_BUDGET))
 MUTATION_RELEASE_CHILDREN ?= $(if $(filter Darwin,$(UNAME_S)),1,$(shell "$(PYTHON_BIN)" -c 'import sys; sys.stdout.write(str(max(1, int("$(LOCAL_CPU_BUDGET)") // int("$(RELEASE_GATE_JOBS)"))))' 2>/dev/null || printf 1))
 MUTATION_ARGS    ?=
+# Extra arguments for scripts/mutation_gate.py; the gate selects its own slices.
+MUTATION_GATE_ARGS ?=
 MUTATION_DEBUG   ?= false
 MUTATION_DIFF_BASE ?= origin/main
 # A feature branch asks "what is unmerged", and origin/main answers it. A release

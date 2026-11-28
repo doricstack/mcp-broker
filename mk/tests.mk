@@ -3,10 +3,21 @@
 # real source tree is present; the stamp makes it free once it exists.
 TEST_DEPS ?= $(if $(wildcard $(REQUIREMENTS)),deps,)
 
-.PHONY: test _test-impl _test-targeted _test-unit-fanout _test-journey-fanout _test-live-fanout _test-e2e-fanout test-unit test-journey test-live test-live-targeted test-e2e test-quick test-cov xdist-benchmark precommit _precommit-impl _precommit-unit-fanout _precommit-journey-fanout quality-gate
+.PHONY: test test-full test-impacted _test-impl _test-targeted _test-unit-fanout _test-journey-fanout _test-live-fanout _test-e2e-fanout test-unit test-journey test-live test-live-targeted test-e2e test-quick test-cov xdist-benchmark precommit _precommit-impl _precommit-unit-fanout _precommit-journey-fanout quality-gate
 
-test: $(TEST_DEPS) ## Run all test tiers in parallel
-	$(call timed_make,"test: total",_test-impl PYTEST_WORKERS="$(PYTEST_WORKERS)")
+# The shared selector, or this repository's own override under .cits/.
+CITS ?= $(HOME)/.llm-shared/scripts/test-impact.sh
+
+test: $(TEST_DEPS) ## Run the tests this change affects
+	$(call log_step,"Running the tests this change affects")
+	@$(CITS) --tier commit --repo "$(CURDIR)"
+
+test-full: $(TEST_DEPS) ## Run all test tiers in parallel (the whole suite)
+	$(call timed_make,"test-full: total",_test-impl PYTEST_WORKERS="$(PYTEST_WORKERS)")
+
+test-impacted: $(TEST_DEPS) ## Run the tests this branch affects, diffed against origin/main
+	$(call log_step,"Running the tests this branch affects")
+	@$(CITS) --tier push --base $(or $(BASE),origin/main) --repo "$(CURDIR)"
 
 _test-impl:
 ifneq ($(strip $(PYTEST_ARGS)),)

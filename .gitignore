@@ -17,6 +17,8 @@ config/broker.private.yaml
 .pytest_cache/
 .mutmut-cache/
 mutants/
+# Per-slice mutation receipts (MD-RU): runtime state, never committed.
+.mutation-receipts/
 __pycache__/
 *.pyc
 *.log

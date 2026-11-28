@@ -336,6 +336,9 @@
         "env_files": {
           "$ref": "#/$defs/envMap"
         },
+        "http_headers": {
+          "$ref": "#/$defs/httpHeaderMap"
+        },
         "session_env": {
           "$ref": "#/$defs/sessionEnvMap"
         },
@@ -524,6 +527,16 @@
       "type": "object",
       "propertyNames": {
         "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:/-]*$"
+      },
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+      }
+    },
+    "httpHeaderMap": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[A-Za-z0-9!#$%&'*+.^_`|~-]+$"
       },
       "additionalProperties": {
         "type": "string",

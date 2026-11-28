@@ -14,10 +14,11 @@ from typing import Any, Sequence
 import yaml
 
 from mcp_broker.config import BrokerConfig
+from mcp_broker.config_keys import BROKER_OWNED_HEADER_NAMES, HTTP_HEADER_NAME_PATTERN
 
 
 ENV_REFERENCE_PATTERN = re.compile(
-    r"^(?:[A-Za-z0-9_ -]+)?\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$"
+    r"^((?:[A-Za-z0-9_ -]+)?)\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$"
 )
 ENV_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 TEXT_ENCODING = "utf-8"
@@ -316,7 +317,7 @@ def _http_server_to_upstream(
     url = server_config.get("url")
     if not isinstance(url, str) or not url:
         return {}, "http server requires url"
-    env, error = _parse_header_mapping(server_config.get("headers", {}))
+    env, headers, error = _parse_header_mapping(server_config.get("headers", {}))
     if error is not None:
         return {}, error
     upstream = _base_import(server_name, profiles)
@@ -328,6 +329,8 @@ def _http_server_to_upstream(
     )
     if env:
         upstream["env"] = env
+    if headers:
+        upstream["http_headers"] = headers
     return upstream, None
 
 
@@ -357,30 +360,102 @@ def _parse_env_mapping(value: object) -> tuple[dict[str, str], str | None]:
     return parsed, None
 
 
-def _parse_header_mapping(value: object) -> tuple[dict[str, str], str | None]:
+def _parse_header_mapping(
+    value: object,
+) -> tuple[dict[str, str], dict[str, str], str | None]:
+    """An imported entry's headers, as env targets and as headers to send.
+
+    The env mapping alone only ever delivered `AUTHORIZATION` (the bearer
+    path); every other header was resolved into an env var nothing read. The
+    third element is the original spelling, which is what a server matches.
+    `Authorization` stays on the env path and out of this map; a name the
+    broker's config would refuse (not a token, or one it sets itself) is left
+    out rather than failing the import. Two header names normalizing to one env
+    target, and a literal prefix on a forwarded header, are refused: the config
+    could not carry either, and importing them would change what goes on the
+    wire without saying so.
+    """
     if not isinstance(value, dict):
-        return {}, "headers must be an object"
+        return {}, {}, "headers must be an object"
     parsed: dict[str, str] = {}
+    forwarded: dict[str, str] = {}
+    spellings: dict[str, str] = {}
     for header_name, source_value in value.items():
         if not isinstance(header_name, str):
-            return {}, "header keys must be strings"
+            return {}, {}, "header keys must be strings"
+        lowered = header_name.lower()
+        if lowered in spellings:
+            return {}, {}, (
+                f"headers.{header_name} and {spellings[lowered]} differ only in "
+                "case; one header name cannot be spelled twice"
+            )
+        spellings[lowered] = header_name
+        is_authorization = lowered == "authorization"
+        forward = (
+            not is_authorization
+            and lowered not in BROKER_OWNED_HEADER_NAMES
+            and bool(HTTP_HEADER_NAME_PATTERN.fullmatch(header_name))
+        )
+        # A name the broker never sends writes no env target at all: the target
+        # would be read by nothing, and one ending in _TOKEN would be picked up
+        # as the bearer, sending that secret as Authorization.
+        if not forward and not is_authorization:
+            continue
         target_name = _header_env_name(header_name)
-        source_name = _extract_env_source(source_value)
-        if source_name is None:
-            return {}, f"headers.{header_name} must reference an environment variable"
+        if not ENV_NAME_PATTERN.fullmatch(target_name):
+            return {}, {}, (
+                f"headers.{header_name} cannot be mapped to an environment "
+                f"variable: {target_name} does not start with a letter or underscore"
+            )
+        reference = _extract_env_reference(source_value)
+        if reference is None:
+            return {}, {}, f"headers.{header_name} must reference an environment variable"
+        source_name, literal_prefix = reference
+        # The bearer path emits `Bearer <value>` and nothing else, so a prefix
+        # there means the scheme; any other scheme would be replaced on the
+        # wire without a word.
+        if literal_prefix and not (
+            is_authorization and literal_prefix.lower() == "bearer "
+        ):
+            return {}, {}, (
+                f"headers.{header_name} has a literal prefix; a configured header "
+                "carries only the value of the variable it names"
+            )
+        # Every header that writes a target reads it at request time, so two
+        # writing one target means one would carry the other's value.
+        if target_name in parsed and parsed[target_name] != source_name:
+            return {}, {}, (
+                f"headers.{header_name} resolves to {target_name}, which another "
+                "header already uses for a different variable"
+            )
         parsed[target_name] = source_name
-    return parsed, None
+        if forward:
+            forwarded[header_name] = target_name
+    return parsed, forwarded, None
 
 
 def _extract_env_source(value: object) -> str | None:
+    reference = _extract_env_reference(value)
+    return None if reference is None else reference[0]
+
+
+def _extract_env_reference(value: object) -> tuple[str, str] | None:
+    """(variable name, literal prefix) for a reference, or None.
+
+    The prefix is empty for a bare name. An env value may keep one (`Bearer
+    ${T}`); a forwarded header may not, because a configured header carries
+    only the target's value.
+    """
     if not isinstance(value, str) or not value:
         return None
     if ENV_NAME_PATTERN.match(value):
-        return value
+        return value, ""
     match = ENV_REFERENCE_PATTERN.match(value)
     if match is None:
         return None
-    return match.group(1)
+    # The literal part is what the pattern captured before the `$`, not what
+    # precedes the name: `${T}` is a bare reference and `Bearer ${T}` is not.
+    return match.group(2), match.group(1)
 
 
 def _header_env_name(header_name: str) -> str:

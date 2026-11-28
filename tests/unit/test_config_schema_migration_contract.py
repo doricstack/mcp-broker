@@ -293,6 +293,7 @@ def test_schema_field_inventory_matches_migration_fixture() -> None:
         "upstreams.*.enabled",
         "upstreams.*.env",
         "upstreams.*.env_files",
+        "upstreams.*.http_headers",
         "upstreams.*.health",
         "upstreams.*.health.call_timeout_seconds",
         "upstreams.*.health.http_retry_attempts",

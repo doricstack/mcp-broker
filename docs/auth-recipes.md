@@ -106,6 +106,54 @@ upstreams:
 Each `request_meta` value must reference an `env` or `env_files` key. Config
 validation rejects metadata that points at an unknown source.
 
+## HTTP Request Headers
+
+Use `http_headers:` on an HTTP upstream when the remote endpoint authorizes on a
+header other than a bearer token, such as a Cloudflare Access service token.
+Each value references an `env` or `env_files` key, so the secret stays in the
+runtime store and never appears in the config.
+
+```yaml
+upstreams:
+  example-access-http:
+    enabled: true
+    mode: shared
+    transport: http
+    tool_prefix: example-access
+    command: https://example.invalid/mcp
+    state_dir: upstreams/example-access-http
+    profiles:
+      - manual-test
+    env_files:
+      ACCESS_CLIENT_ID: "{runtime.secrets_dir}/ACCESS_CLIENT_ID"
+      ACCESS_CLIENT_SECRET: "{runtime.secrets_dir}/ACCESS_CLIENT_SECRET"
+    http_headers:
+      CF-Access-Client-Id: ACCESS_CLIENT_ID
+      CF-Access-Client-Secret: ACCESS_CLIENT_SECRET
+```
+
+The value is read when each request is built, so rotating the secret file takes
+effect on the next call without a restart. `http_headers` works on `http` and
+`sse`, and a value containing a carriage return or newline is refused instead
+of sent.
+
+Two rules keep a header and the bearer mechanism from fighting: a target named
+in `http_headers` is never used as the bearer token (so `CF_ACCESS_TOKEN` does
+not also become `Authorization: Bearer`), and a configured `Authorization`
+header replaces the bearer mechanism outright. `Content-Length`,
+`Transfer-Encoding`, `Connection`, `Content-Type`, `Accept`,
+`Accept-Encoding`, `Mcp-Protocol-Version`, `Host` and `Mcp-Session-Id` are set
+by the broker on every request, so configuring one is refused at parse rather
+than silently replaced; so is one header name spelled twice with different
+case. A bearer token from a target no header names still applies
+alongside.
+
+The broker does not follow a redirect. A redirect handler has to strip every
+header it cannot vouch for, and the standard one strips almost none, so a 3xx
+would carry each configured header and the bearer to whatever host the location
+names. A redirect is reported as an upstream error: point the upstream at its
+final URL instead.
+
 ## Approval requests
 
 Set `relay_elicitation: true` only on an upstream that needs MCP approval

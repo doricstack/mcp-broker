@@ -1,7 +1,14 @@
-.PHONY: mutation _mutation-impl mutation-linux _mutation-linux-impl mutate-file release-gate _release-gate-impl _release-gate-quality _release-gate-package _release-gate-smoke _release-gate-mutation _release-gate-mutation-run
+.PHONY: mutation mutation-gate _mutation-impl _mutation-gate-impl mutation-linux _mutation-linux-impl mutate-file release-gate _release-gate-impl _release-gate-quality _release-gate-package _release-gate-smoke _release-gate-mutation _release-gate-mutation-run
 
 mutation: $(VENV_DIR)/.deps.stamp ## Run mutation tests with mutmut
 	$(call timed_make,"mutation: total",_mutation-impl)
+
+mutation-gate: $(VENV_DIR)/.deps.stamp ## Measure, reuse and record per-slice mutation receipts
+	$(call timed_make,"mutation-gate: total",_mutation-gate-impl)
+
+_mutation-gate-impl:
+	$(call log_step,"Mutation gate")
+	@PYTHONPATH="$(PYTHONPATH)" "$(PYTHON)" "$(ROOT)/scripts/mutation_gate.py" --repo "$(ROOT)" $(MUTATION_GATE_ARGS)
 
 _mutation-impl:
 	@if [[ -n "$(strip $(MUTATION_PATHS_TO_MUTATE))" || -n "$(strip $(MUTATION_TESTS_TO_RUN))" ]]; then \

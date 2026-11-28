@@ -5,6 +5,28 @@ from __future__ import annotations
 import re
 
 ENV_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# RFC 7230 header field name: a token, so no colon, space or control character.
+HTTP_HEADER_NAME_PATTERN = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
+# Headers the broker's own client sets to frame or route the request, or to
+# declare what the body and the conversation are (content type, accept and the
+# protocol version). A configured value for one of these is refused at parse,
+# because the client would either trust it (and mis-frame the body) or be
+# silently overridden. `accept-encoding` is here because the client asks for an
+# identity response and never decompresses one: a configured `gzip` would make
+# a compressed upstream body fail to decode.
+BROKER_OWNED_HEADER_NAMES = frozenset(
+    {
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "content-type",
+        "accept",
+        "accept-encoding",
+        "mcp-protocol-version",
+        "host",
+        "mcp-session-id",
+    }
+)
 META_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]*$")
 SESSION_ENV_SOURCES = frozenset({"client_cwd"})
 SESSION_ENV_ALLOWED_MESSAGE = ", ".join(sorted(SESSION_ENV_SOURCES))
@@ -60,6 +82,7 @@ UPSTREAM_KEYS = frozenset(
         "profiles",
         "env",
         "env_files",
+        "http_headers",
         "session_env",
         "request_meta",
         "forward_request_meta",

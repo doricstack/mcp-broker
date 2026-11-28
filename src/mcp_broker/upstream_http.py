@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import json
 import os
 import threading
@@ -12,6 +12,7 @@ from typing import Any
 
 from mcp_broker import __version__
 from mcp_broker.config import UpstreamConfig
+from mcp_broker.config_keys import BROKER_OWNED_HEADER_NAMES, HTTP_HEADER_NAME_PATTERN
 from mcp_broker.protocol import SUPPORTED_PROTOCOL_VERSIONS
 from mcp_broker.request_metadata import broker_request_metadata
 
@@ -20,6 +21,52 @@ MCP_PROTOCOL_VERSION_HEADER = "MCP-Protocol-Version"
 MCP_SESSION_ID_HEADER = "Mcp-Session-Id"
 CONTENT_TYPE_HEADER = "Content-Type"
 RETRYABLE_HTTP_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+
+
+class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    """Refuse a redirect instead of following it with the credentials attached.
+
+    urllib's default handler strips only Content-Length and Content-Type, so a
+    3xx would carry the bearer and every configured header (an Access client
+    secret among them) to whatever host the Location names. A Streamable HTTP
+    endpoint answers where it is configured; a redirect means the URL is wrong.
+    """
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> None:
+        # urllib does not close the response itself when this raises, and the
+        # socket would sit open until the garbage collector takes it.
+        fp.close()
+        raise urllib.error.URLError(
+            f"upstream redirected to {newurl}; the configured URL must be the endpoint"
+        )
+
+
+# One opener for every client: the redirect handler is the only difference from
+# the default, and installing it here keeps a plain `urlopen` out of this path.
+_HTTP_OPENER = urllib.request.build_opener(_RefuseRedirects)
+
+
+def _open(
+    request: urllib.request.Request,
+    *,
+    timeout: int,
+    opener: Any | None = None,
+) -> Any:
+    """Send one request, so the network boundary is a name the tests can stand in for.
+
+    The opener is a parameter as well as a module global: the one behaviour here
+    is that the caller's timeout reaches the request, and a test can only prove
+    that by handing in an opener that records what it was asked to do.
+    """
+    return (_HTTP_OPENER if opener is None else opener).open(request, timeout=timeout)
 
 
 class HttpUpstreamError(Exception):
@@ -36,9 +83,15 @@ class HttpUpstreamClient:
         upstream: UpstreamConfig,
         *,
         environ: Mapping[str, str] | None = None,
+        open_request: Callable[..., Any] | None = None,
     ) -> None:
         self.upstream = upstream
         self._environ = os.environ if environ is None else environ
+        # The request boundary is injected rather than reached through the
+        # module: a test that stands in for the network then hands this client
+        # its own opener, instead of patching a global that every other client
+        # in the same run would see.
+        self._open_request = _open if open_request is None else open_request
         self._next_id = 0
         self._initialized = False
         self._session_id: str | None = None
@@ -208,7 +261,7 @@ class HttpUpstreamClient:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
+            with self._open_request(request, timeout=timeout_seconds) as response:
                 response_body = response.read()
                 session_id = response.headers.get(MCP_SESSION_ID_HEADER)
                 if session_id:
@@ -239,21 +292,83 @@ class HttpUpstreamClient:
             CONTENT_TYPE_HEADER: "application/json",
             MCP_PROTOCOL_VERSION_HEADER: SUPPORTED_PROTOCOL_VERSIONS[0],
         }
-        token = self._bearer_token()
+        resolved = self._resolved_environment()
+        token = self._bearer_token(resolved)
         if token is not None:
             headers["Authorization"] = f"Bearer {token}"
+        headers.update(self._configured_headers(resolved))
         if self._session_id is not None:
             headers[MCP_SESSION_ID_HEADER] = self._session_id
         return headers
 
-    def _bearer_token(self) -> str | None:
-        resolved = self.upstream.resolve_environment(self._environ)
-        if "AUTHORIZATION" in resolved:
-            return resolved["AUTHORIZATION"].removeprefix("Bearer ")
+    def _resolved_environment(self) -> dict[str, str]:
+        try:
+            return self.upstream.resolve_environment(self._environ)
+        except ValueError as exc:
+            raise HttpUpstreamError(str(exc)) from exc
+
+    def _configured_headers(self, resolved: Mapping[str, str]) -> dict[str, str]:
+        """The upstream's own headers, each read from its configured env value.
+
+        A value carrying CR or LF would split one header into two, so it is
+        refused rather than sent: the value comes from a secret store, and a
+        store is still not a place to trust blindly.
+        """
+        headers: dict[str, str] = {}
+        spellings: dict[str, str] = {}
+        for header_name, env_name in self.upstream.http_headers.items():
+            # The config parse refuses all of these, but an upstream can also
+            # be built directly, and the wire is where a bad name does damage.
+            lowered = header_name.lower()
+            if lowered in spellings:
+                raise HttpUpstreamError(
+                    f"header {header_name} and {spellings[lowered]} for upstream "
+                    f"{self.upstream.name} differ only in case; the request "
+                    "library would keep one and drop the other"
+                )
+            spellings[lowered] = header_name
+            if not HTTP_HEADER_NAME_PATTERN.fullmatch(header_name):
+                raise HttpUpstreamError(
+                    f"header name for upstream {self.upstream.name} is not an "
+                    f"HTTP token: {header_name!r}"
+                )
+            if lowered in BROKER_OWNED_HEADER_NAMES:
+                raise HttpUpstreamError(
+                    f"header for upstream {self.upstream.name} is set by the "
+                    f"broker: {header_name}"
+                )
+            value = resolved.get(env_name)
+            if value is None:
+                raise HttpUpstreamError(
+                    f"missing header value for upstream {self.upstream.name}: "
+                    f"{header_name} needs {env_name}"
+                )
+            if "\r" in value or "\n" in value:
+                raise HttpUpstreamError(
+                    f"header value for upstream {self.upstream.name} contains a line break: "
+                    f"{header_name}"
+                )
+            headers[header_name] = value
+        return headers
+
+    def _bearer_token(self, resolved: Mapping[str, str]) -> str | None:
+        """The bearer token, from AUTHORIZATION or the one target ending in _TOKEN.
+
+        A target that feeds a configured header is never a token source. Naming
+        an Access secret `..._TOKEN` would otherwise send it twice, once as its
+        own header and once as the bearer, and a second such target would make
+        every call fail as ambiguous. A configured `Authorization` header means
+        the upstream owns that header outright.
+        """
+        if "authorization" in {name.lower() for name in self.upstream.http_headers}:
+            return None
+        header_sources = set(self.upstream.http_headers.values())
+        if "AUTHORIZATION" in resolved and "AUTHORIZATION" not in header_sources:
+            return self._checked_token(resolved["AUTHORIZATION"].removeprefix("Bearer "))
         token_values = [
             value
             for target_name, value in resolved.items()
-            if target_name.endswith("_TOKEN")
+            if target_name.endswith("_TOKEN") and target_name not in header_sources
         ]
         if not token_values:
             return None
@@ -261,7 +376,19 @@ class HttpUpstreamClient:
             raise HttpUpstreamError(
                 f"multiple bearer token env values configured for upstream {self.upstream.name}"
             )
-        return token_values[0]
+        return self._checked_token(token_values[0])
+
+    def _checked_token(self, token: str) -> str:
+        """Refuse a token carrying CR or LF, the same as any configured header.
+
+        `http.client` would raise a bare ValueError on it, outside the error
+        type every caller handles.
+        """
+        if "\r" in token or "\n" in token:
+            raise HttpUpstreamError(
+                f"bearer token for upstream {self.upstream.name} contains a line break"
+            )
+        return token
 
     def _result_from_response(
         self,

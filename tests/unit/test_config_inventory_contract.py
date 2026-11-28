@@ -282,9 +282,26 @@ def test_private_config_keeps_llm_profile_exposure_in_parity() -> None:
     }
 
     # Every upstream Claude sees must reach the other two as well, so a tool is
-    # never wired for Claude alone.
+    # never wired for Claude alone. Codex is the one exception, and only for the
+    # browser runtimes it runs itself: the shared browser-automation rule retires
+    # the brokered ones on that profile. The exemption has to be EARNED rather
+    # than declared: the upstream must be tagged browser AND reach both other LLM
+    # profiles, so the tag cannot hide a tool wired for Claude alone, and the
+    # private names stay out of this public tree. Measured 2026-11-27: the live
+    # config had the two browser runtimes on claude and agy, absent from codex by
+    # that rule, and this assertion called it a defect.
+    codex_runs_browsers_itself = {
+        upstream.name
+        for upstream in config.upstreams.values()
+        if "browser" in upstream.tags
+        and "claude" in upstream.profiles
+        and "agy" in upstream.profiles
+    }
     assert enabled_by_profile["claude"] <= enabled_by_profile["agy"]
-    assert enabled_by_profile["claude"] <= enabled_by_profile["codex"]
+    assert (
+        enabled_by_profile["claude"] - codex_runs_browsers_itself
+        <= enabled_by_profile["codex"]
+    )
 
     # The three sets are not identical, and should not be asserted equal: a
     # client's execution model decides what it needs. An upstream that runs work

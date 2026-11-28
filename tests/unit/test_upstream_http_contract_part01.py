@@ -16,8 +16,10 @@ class FakeMcpHttpServer:
         list_notification_only: bool = False,
         list_response_id: int | str | None = None,
         method_statuses: dict[str, list[int]] | None = None,
+        redirect_to: str | None = None,
     ) -> None:
         self.status = status
+        self.redirect_to = redirect_to
         self.method_statuses = {
             method: list(statuses) for method, statuses in (method_statuses or {}).items()
         }
@@ -59,7 +61,14 @@ class FakeMcpHttpServer:
             def do_POST(self) -> None:
                 self.close_connection = True
                 length = int(self.headers.get("Content-Length", "0"))
-                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                raw = self.rfile.read(length)
+                if owner.redirect_to is not None:
+                    self.send_response(302)
+                    self.send_header("Location", owner.redirect_to)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                payload = json.loads(raw.decode("utf-8"))
                 owner.records.append(
                     {
                         "method": payload.get("method"),
@@ -679,3 +688,410 @@ def test_http_upstream_initialize_forwards_timeout_to_each_post(
         ("request:initialize:0", 47),
         ("notification:notifications/initialized", 47),
     ]
+
+
+def test_http_upstream_sends_configured_headers_from_its_env_values() -> None:
+    """A remote endpoint can authorize on a header other than a bearer token.
+
+    Cloudflare Access is the one that made this necessary (2026-11-27): the
+    broker on the work lane has to present a service-token pair, and the value
+    must come from the upstream's own env rather than from the config file.
+    """
+    from mcp_broker.config import UpstreamConfig
+    from mcp_broker.upstream_http import HttpUpstreamClient
+
+    with FakeMcpHttpServer() as server:
+        client = HttpUpstreamClient(
+            UpstreamConfig(
+                name="remote-repo",
+                command=server.url,
+                transport="http",
+                env={
+                    "ACCESS_CLIENT_ID": "UNIT_ACCESS_CLIENT_ID",
+                    "ACCESS_CLIENT_SECRET": "UNIT_ACCESS_CLIENT_SECRET",
+                    "GITHUB_PERSONAL_ACCESS_TOKEN": "UNIT_GITHUB_TOKEN",
+                },
+                http_headers={
+                    "CF-Access-Client-Id": "ACCESS_CLIENT_ID",
+                    "CF-Access-Client-Secret": "ACCESS_CLIENT_SECRET",
+                },
+            ),
+            environ={
+                "UNIT_ACCESS_CLIENT_ID": "id.example",
+                "UNIT_ACCESS_CLIENT_SECRET": "secret.example",
+                "UNIT_GITHUB_TOKEN": "unit-test-token",
+            },
+        )
+
+        client.list_tools(timeout_seconds=2)
+
+    assert server.records, "the client sent nothing"
+    for record in server.records:
+        assert _header(record["headers"], "CF-Access-Client-Id") == "id.example"
+        assert _header(record["headers"], "CF-Access-Client-Secret") == "secret.example"
+        # The bearer token is unaffected: the two mechanisms coexist.
+        assert _header(record["headers"], "Authorization") == "Bearer unit-test-token"
+
+
+def test_a_header_with_no_value_names_the_header_and_the_target() -> None:
+    """The parse refuses this, so only a directly built upstream can reach it.
+
+    A configured upstream names a declared target, and `resolve_environment`
+    raises for a declared target with no value. Built in code, the mapping can
+    still point at nothing, and then the failure must name both halves rather
+    than reach the wire as an empty header.
+    """
+    from mcp_broker.config import UpstreamConfig
+    from mcp_broker.upstream_http import HttpUpstreamClient, HttpUpstreamError
+
+    client = HttpUpstreamClient(
+        UpstreamConfig(
+            name="remote-repo",
+            command="http://127.0.0.1:1/mcp",
+            transport="http",
+            http_headers={"CF-Access-Client-Secret": "ACCESS_CLIENT_SECRET"},
+        ),
+        environ={},
+    )
+
+    with pytest.raises(HttpUpstreamError) as caught:
+        client.list_tools(timeout_seconds=1)
+
+    message = str(caught.value)
+    assert "CF-Access-Client-Secret" in message
+    assert "ACCESS_CLIENT_SECRET" in message
+
+
+def test_a_declared_env_value_with_no_source_is_an_http_error() -> None:
+    """A missing host variable surfaces as the upstream's own error type.
+
+    `resolve_environment` raises ValueError; before 2026-11-27 that escaped the
+    HTTP client as a bare ValueError, outside the error type every caller
+    handles.
+    """
+    from mcp_broker.config import UpstreamConfig
+    from mcp_broker.upstream_http import HttpUpstreamClient, HttpUpstreamError
+
+    client = HttpUpstreamClient(
+        UpstreamConfig(
+            name="remote-repo",
+            command="http://127.0.0.1:1/mcp",
+            transport="http",
+            env={"ACCESS_CLIENT_ID": "UNIT_ACCESS_CLIENT_ID"},
+        ),
+        environ={},
+    )
+
+    with pytest.raises(HttpUpstreamError) as caught:
+        client.list_tools(timeout_seconds=1)
+
+    assert "UNIT_ACCESS_CLIENT_ID" in str(caught.value)
+
+
+@pytest.mark.parametrize("line_break", ["\r\n", "\r", "\n"])
+def test_a_header_value_with_a_line_break_never_reaches_the_wire(line_break: str) -> None:
+    """A CR or LF in a value would split one header into two, on its own or together."""
+    from mcp_broker.config import UpstreamConfig
+    from mcp_broker.upstream_http import HttpUpstreamClient, HttpUpstreamError
+
+    with FakeMcpHttpServer() as server:
+        client = HttpUpstreamClient(
+            UpstreamConfig(
+                name="remote-repo",
+                command=server.url,
+                transport="http",
+                env={"ACCESS_CLIENT_ID": "UNIT_ACCESS_CLIENT_ID"},
+                http_headers={"CF-Access-Client-Id": "ACCESS_CLIENT_ID"},
+            ),
+            environ={"UNIT_ACCESS_CLIENT_ID": f"id.example{line_break}X-Injected: 1"},
+        )
+
+        with pytest.raises(HttpUpstreamError) as caught:
+            client.list_tools(timeout_seconds=2)
+
+    assert "line break" in str(caught.value)
+    assert server.records == [], "a split header must never be sent"
+
+
+def test_a_configured_authorization_header_owns_that_header() -> None:
+    """A configured `Authorization` replaces the bearer mechanism outright."""
+    from mcp_broker.config import UpstreamConfig
+    from mcp_broker.upstream_http import HttpUpstreamClient
+
+    with FakeMcpHttpServer() as server:
+        client = HttpUpstreamClient(
+            UpstreamConfig(
+                name="remote-repo",
+                command=server.url,
+                transport="http",
+                env={
+                    "SERVICE_AUTH": "UNIT_SERVICE_AUTH",
+                    "GITHUB_PERSONAL_ACCESS_TOKEN": "UNIT_GITHUB_TOKEN",
+                },
+                http_headers={"Authorization": "SERVICE_AUTH"},
+            ),
+            environ={
+                "UNIT_SERVICE_AUTH": "Basic dW5pdDp0ZXN0",
+                "UNIT_GITHUB_TOKEN": "unit-test-token",
+            },
+        )
+
+        client.list_tools(timeout_seconds=2)
+
+    assert server.records, "the client sent nothing"
+    for record in server.records:
+        assert _header(record["headers"], "Authorization") == "Basic dW5pdDp0ZXN0"
+
+
+def test_an_authorization_header_matcher_ignores_case() -> None:
+    """A configured `AUTHORIZATION` owns that header whatever its spelling.
+
+    The bearer is emitted under the name `Authorization`, so a differently
+    spelled configured header would leave two authorization headers on one
+    request and the endpoint would see whichever one the library kept.
+    """
+    from mcp_broker.config import UpstreamConfig
+    from mcp_broker.upstream_http import HttpUpstreamClient
+
+    client = HttpUpstreamClient(
+        UpstreamConfig(
+            name="remote-repo",
+            command="https://example.invalid/mcp",
+            transport="http",
+            env={
+                "SERVICE_AUTH": "UNIT_SERVICE_AUTH",
+                "GITHUB_PERSONAL_ACCESS_TOKEN": "UNIT_GITHUB_TOKEN",
+            },
+            http_headers={"AUTHORIZATION": "SERVICE_AUTH"},
+        ),
+        environ={
+            "UNIT_SERVICE_AUTH": "Basic dW5pdDp0ZXN0",
+            "UNIT_GITHUB_TOKEN": "unit-test-token",
+        },
+    )
+
+    headers = client._headers()
+
+    authorization = [key for key in headers if key.lower() == "authorization"]
+    assert authorization == ["AUTHORIZATION"]
+    assert headers["AUTHORIZATION"] == "Basic dW5pdDp0ZXN0"
+
+
+def test_a_target_named_authorization_can_feed_another_header_instead() -> None:
+    """The raw target value is the header's value, with no bearer prefix added."""
+    from mcp_broker.config import UpstreamConfig
+    from mcp_broker.upstream_http import HttpUpstreamClient
+
+    with FakeMcpHttpServer() as server:
+        client = HttpUpstreamClient(
+            UpstreamConfig(
+                name="remote-repo",
+                command=server.url,
+                transport="http",
+                env={"AUTHORIZATION": "UNIT_HTTP_AUTHORIZATION"},
+                http_headers={"X-Service-Auth": "AUTHORIZATION"},
+            ),
+            environ={"UNIT_HTTP_AUTHORIZATION": "unit-raw-value"},
+        )
+
+        client.list_tools(timeout_seconds=2)
+
+    assert server.records, "the client sent nothing"
+    for record in server.records:
+        assert _header(record["headers"], "X-Service-Auth") == "unit-raw-value"
+        assert not [
+            key for key in record["headers"] if key.lower() == "authorization"
+        ]
+
+
+def test_a_header_source_named_token_is_not_also_the_bearer() -> None:
+    """A target feeding a configured header is never a bearer source.
+
+    The bearer scan takes any env target ending in `_TOKEN`. A service-token
+    secret named that way would otherwise be sent twice: once as its own header
+    and once as `Authorization: Bearer`, and a second such target would make
+    every call fail as ambiguous.
+    """
+    from mcp_broker.config import UpstreamConfig
+    from mcp_broker.upstream_http import HttpUpstreamClient
+
+    with FakeMcpHttpServer() as server:
+        client = HttpUpstreamClient(
+            UpstreamConfig(
+                name="remote-repo",
+                command=server.url,
+                transport="http",
+                env={"ACCESS_TOKEN": "UNIT_ACCESS_TOKEN"},
+                http_headers={"CF-Access-Client-Secret": "ACCESS_TOKEN"},
+            ),
+            environ={"UNIT_ACCESS_TOKEN": "secret.example"},
+        )
+
+        client.list_tools(timeout_seconds=2)
+
+    assert server.records, "the client sent nothing"
+    for record in server.records:
+        assert _header(record["headers"], "CF-Access-Client-Secret") == "secret.example"
+        assert not [
+            key for key in record["headers"] if key.lower() == "authorization"
+        ]
+
+
+def test_a_header_source_does_not_make_the_bearer_ambiguous() -> None:
+    """Two `_TOKEN` targets are fine when one of them only feeds a header."""
+    from mcp_broker.config import UpstreamConfig
+    from mcp_broker.upstream_http import HttpUpstreamClient
+
+    with FakeMcpHttpServer() as server:
+        client = HttpUpstreamClient(
+            UpstreamConfig(
+                name="remote-repo",
+                command=server.url,
+                transport="http",
+                env={
+                    "ACCESS_TOKEN": "UNIT_ACCESS_TOKEN",
+                    "GITHUB_PERSONAL_ACCESS_TOKEN": "UNIT_GITHUB_TOKEN",
+                },
+                http_headers={"CF-Access-Client-Secret": "ACCESS_TOKEN"},
+            ),
+            environ={
+                "UNIT_ACCESS_TOKEN": "secret.example",
+                "UNIT_GITHUB_TOKEN": "unit-test-token",
+            },
+        )
+
+        client.list_tools(timeout_seconds=2)
+
+    assert server.records, "the client sent nothing"
+    for record in server.records:
+        assert _header(record["headers"], "CF-Access-Client-Secret") == "secret.example"
+        assert _header(record["headers"], "Authorization") == "Bearer unit-test-token"
+
+
+@pytest.mark.parametrize("line_break", ["\r\n", "\r", "\n"])
+def test_a_bearer_token_with_a_line_break_never_reaches_the_wire(line_break: str) -> None:
+    """`http.client` rejects this with a bare ValueError, outside the handled type.
+
+    Either byte alone splits the header; the pair is not the only case.
+    """
+    from mcp_broker.config import UpstreamConfig
+    from mcp_broker.upstream_http import HttpUpstreamClient, HttpUpstreamError
+
+    with FakeMcpHttpServer() as server:
+        client = HttpUpstreamClient(
+            UpstreamConfig(
+                name="remote-repo",
+                command=server.url,
+                transport="http",
+                env={"AUTHORIZATION": "UNIT_HTTP_AUTHORIZATION"},
+            ),
+            environ={"UNIT_HTTP_AUTHORIZATION": f"Bearer tok{line_break}X-Injected: 1"},
+        )
+
+        with pytest.raises(HttpUpstreamError) as caught:
+            client.list_tools(timeout_seconds=2)
+
+    assert "line break" in str(caught.value)
+    assert server.records == [], "a split header must never be sent"
+
+
+@pytest.mark.parametrize(
+    ("header_name", "env_name", "message"),
+    [
+        ("Host", "HOST", "is set by the broker"),
+        ("hOsT", "HOST", "is set by the broker"),
+        ("Mcp-Session-Id", "SESSION_ID", "is set by the broker"),
+        ("Bad Header", "BAD_HEADER", "is not an HTTP token"),
+        ("No\r\nBreak", "NO_BREAK", "is not an HTTP token"),
+    ],
+)
+def test_http_upstream_refuses_a_header_the_config_would_refuse(
+    header_name: str,
+    env_name: str,
+    message: str,
+) -> None:
+    """An upstream built directly skips the config parse, so the client refuses too."""
+    from mcp_broker.config import UpstreamConfig
+    from mcp_broker.upstream_http import HttpUpstreamClient, HttpUpstreamError
+
+    with FakeMcpHttpServer() as server:
+        client = HttpUpstreamClient(
+            UpstreamConfig(
+                name="remote-repo",
+                command=server.url,
+                transport="http",
+                env={env_name: "UNIT_HEADER_SOURCE"},
+                http_headers={header_name: env_name},
+            ),
+            environ={"UNIT_HEADER_SOURCE": "secret"},
+        )
+
+        with pytest.raises(HttpUpstreamError) as caught:
+            client.list_tools(timeout_seconds=2)
+
+    assert message in str(caught.value)
+    assert server.records == [], "a refused header must never be sent"
+
+
+def test_http_upstream_refuses_two_spellings_of_one_header() -> None:
+    """The request library capitalizes names, so the second spelling would be
+    silently dropped; an upstream built directly gets the same refusal the
+    config parse gives."""
+    from mcp_broker.config import UpstreamConfig
+    from mcp_broker.upstream_http import HttpUpstreamClient, HttpUpstreamError
+
+    with FakeMcpHttpServer() as server:
+        client = HttpUpstreamClient(
+            UpstreamConfig(
+                name="remote-repo",
+                command=server.url,
+                transport="http",
+                env={"UNIT_KEY_ONE": "UNIT_KEY_ONE", "UNIT_KEY_TWO": "UNIT_KEY_TWO"},
+                http_headers={"X-Api-Key": "UNIT_KEY_ONE", "x-api-key": "UNIT_KEY_TWO"},
+            ),
+            environ={"UNIT_KEY_ONE": "one", "UNIT_KEY_TWO": "two"},
+        )
+
+        with pytest.raises(HttpUpstreamError) as caught:
+            client.list_tools(timeout_seconds=2)
+
+    # The whole sentence: both spellings, in the order the upstream lists them.
+    # A substring lets a mutant put anything where the first spelling belongs,
+    # and a tail check lets it add text after the end.
+    assert str(caught.value) == (
+        "header x-api-key and X-Api-Key for upstream remote-repo differ only in "
+        "case; the request library would keep one and drop the other"
+    )
+    assert server.records == [], "a refused header must never be sent"
+
+
+def test_http_upstream_refuses_a_redirect_instead_of_following_it() -> None:
+    """urllib's redirect handler strips only the body headers, so a 3xx would
+    carry the bearer and every configured header to whatever host it names."""
+    from mcp_broker.config import UpstreamConfig
+    from mcp_broker.upstream_http import HttpUpstreamClient, HttpUpstreamError
+
+    with FakeMcpHttpServer() as target, FakeMcpHttpServer(redirect_to="") as origin:
+        origin.redirect_to = target.url
+        client = HttpUpstreamClient(
+            UpstreamConfig(
+                name="remote-repo",
+                command=origin.url,
+                transport="http",
+                env={
+                    "AUTHORIZATION": "UNIT_REDIRECT_TOKEN",
+                    "ACCESS_CLIENT_SECRET": "UNIT_REDIRECT_SECRET",
+                },
+                http_headers={"CF-Access-Client-Secret": "ACCESS_CLIENT_SECRET"},
+            ),
+            environ={
+                "UNIT_REDIRECT_TOKEN": "unit-token",
+                "UNIT_REDIRECT_SECRET": "unit-secret",
+            },
+        )
+
+        with pytest.raises(HttpUpstreamError) as caught:
+            client.list_tools(timeout_seconds=2)
+
+    assert "redirect" in str(caught.value)
+    assert target.records == [], "no request may reach the redirect target"

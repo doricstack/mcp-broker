@@ -4,6 +4,32 @@ All notable public changes will be recorded here.
 
 ## Unreleased
 
+- Add `http_headers` to HTTP upstreams. Map a header name to one of the
+  upstream's `env` or `env_files` targets, and the broker sends that header on
+  every request with the value read from the target. A remote endpoint that
+  authorizes on something other than a bearer token, such as a Cloudflare
+  Access service token, no longer needs the token in the config or in front of
+  the broker. The key works on `http` and `sse`; a value containing a line
+  break is refused rather than sent; `Content-Length`, `Transfer-Encoding`,
+  `Connection`, `Content-Type`, `Accept`, `Accept-Encoding`,
+  `Mcp-Protocol-Version`, `Host` and `Mcp-Session-Id` are the broker's own and
+  are refused. A target named in `http_headers` is not used as the bearer token,
+  and a configured `Authorization` header replaces the bearer mechanism. Two
+  spellings of one header name (case aside) are refused. An HTTP upstream no
+  longer follows a redirect: the broker's own redirect handler would strip no
+  credentials, so a 3xx is reported instead of carrying the bearer and every
+  configured header to whatever host it names. A project `.mcp.json` import
+  now carries its non-`Authorization` headers through to `http_headers`
+  instead of resolving them into unused env vars; a header the broker cannot
+  send is dropped whole rather than leaving its env target to be read as the
+  bearer, and a name whose env target would start with a digit is refused.
+
+- Maintainer tooling: `make test` runs only the tests a change affects
+  (`make test-full` is the whole suite, `make test-impacted` the branch diff),
+  and `make mutation-gate` records a receipt per measured slice so an unchanged
+  slice reuses its green result instead of being measured again. Neither
+  changes shipped behaviour.
+
 - Add two optional profile settings for result size. `result_size_chars`
   declares `anthropic/maxResultSizeChars` on the `broker_call_tool` entry in
   `tools/list`, so Claude Code keeps text results up to that size inline

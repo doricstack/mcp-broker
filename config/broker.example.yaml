@@ -351,6 +351,18 @@ upstreams:
       http_retry_backoff_seconds: 0
     env:
       AUTHORIZATION: EXAMPLE_HTTP_AUTHORIZATION
+      ACCESS_CLIENT_ID: EXAMPLE_HTTP_ACCESS_CLIENT_ID
+      ACCESS_CLIENT_SECRET: EXAMPLE_HTTP_ACCESS_CLIENT_SECRET
+    # Optional request headers, for a remote endpoint that authorizes on
+    # something other than a bearer token (a Cloudflare Access service token,
+    # for example). Map the header name to one of this upstream's env or
+    # env_files targets, which is where the value is read at request time; it
+    # never lives in this file. Content-Length, Transfer-Encoding, Connection,
+    # Content-Type, Accept, Accept-Encoding, Mcp-Protocol-Version, Host and
+    # Mcp-Session-Id are the broker's own and are refused. Works on http and sse.
+    # http_headers:
+    #   CF-Access-Client-Id: ACCESS_CLIENT_ID
+    #   CF-Access-Client-Secret: ACCESS_CLIENT_SECRET
 
   # Pattern: remote SaaS MCP endpoint with write-capable tools.
   # Keep disabled until the token and write policy are configured. Expose only
