@@ -416,25 +416,26 @@ def test_a_surviving_mutant_fails_the_verdict(tmp_path: Path) -> None:
     assert published["counts"]["survived"] == 1
 
 
-def test_a_slice_with_no_mutant_is_recorded_empty_with_its_reason(
+def test_a_slice_with_no_mutant_is_recorded_empty_and_never_green(
     tmp_path: Path,
 ) -> None:
+    """An empty scope over changed source is recorded with its reason, and is not a pass.
+
+    The recording half is what makes the gap auditable; the verdict half is
+    `empty-scope-is-not-success`: a run that measured no mutant for source the
+    change moved cannot certify it, whatever the reason the slice was empty.
+    """
     repo = _repository(tmp_path)
     _change_source(repo)
 
     result = _run_gate(repo, tmp_path, mutant_status="empty")
 
-    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.returncode != 0, result.stdout + result.stderr
     assert "empty expected=0" in result.stdout
+    assert ("mutmut generated no mutant for src/mcp_broker/alpha.py "
+            "with the tests selected for it") in result.stdout
     published = _last_verdict(repo)
-    assert published["passed"] is True
-    assert published["counts"]["empty_slices"] == [
-        {
-            "slice_id": "src/mcp_broker/alpha.py",
-            "reason": "mutmut generated no mutant for src/mcp_broker/alpha.py "
-            "with the tests selected for it",
-        }
-    ]
+    assert published["passed"] is False
 
 
 def test_a_single_surviving_mutant_is_never_green() -> None:

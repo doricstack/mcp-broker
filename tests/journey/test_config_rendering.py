@@ -49,7 +49,7 @@ def test_codex_render_dry_run_replaces_many_servers_with_broker_entry(tmp_path: 
     assert '[mcp_servers."remote-repo"]' not in rendered
 
 
-def test_claude_render_dry_run_replaces_many_servers_with_broker_entry(tmp_path: Path) -> None:
+def test_claude_render_dry_run_adds_the_broker_entry_and_keeps_the_other_servers(tmp_path: Path) -> None:
     from mcp_broker.config import BrokerConfig
     from mcp_broker.config_render import render_client_config
 
@@ -84,10 +84,12 @@ def test_claude_render_dry_run_replaces_many_servers_with_broker_entry(tmp_path:
     rendered = json.loads(result.rendered_path.read_text(encoding="utf-8"))
     assert rendered == {
         "mcpServers": {
+            "read-store": {"command": "read-store"},
+            "remote-repo": {"command": "remote-repo"},
             "mcp-broker": {
                 "command": "/repo/venv-mcp-broker/bin/mcp-broker-client",
                 "args": ["--socket-path", str(tmp_path / "runtime" / "sockets" / "broker.sock")],
-            }
+            },
         }
     }
 
@@ -112,10 +114,11 @@ def test_apply_render_creates_backup_and_rollback_restores_previous_config(tmp_p
     assert json.loads(result.backup_path.read_text(encoding="utf-8")) == original_config
     assert json.loads(target_path.read_text(encoding="utf-8")) == {
         "mcpServers": {
+            "read-store": {"command": "read-store"},
             "mcp-broker": {
                 "command": "/repo/venv-mcp-broker/bin/mcp-broker-client",
                 "args": ["--socket-path", str(tmp_path / "runtime" / "sockets" / "broker.sock")],
-            }
+            },
         }
     }
 

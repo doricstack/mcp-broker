@@ -78,8 +78,14 @@ make config-render CLIENT=codex CONFIG_RENDER_APPLY=1
 ```
 
 Use `CLIENT=claude` or `CLIENT=agy` for those clients after the matching
-profile validation passes. For another JSON settings client that stores MCP
-servers under top-level `mcpServers`, start with:
+profile validation passes. The JSON renderers add the broker entry and leave
+every other entry under `mcpServers` as they found it, so a client that still
+holds direct servers keeps working while upstreams move into the broker. The
+renderer owns that one entry whole, a stale copy of it included, and writes the
+document back in the order it read it, so a client file is edited rather than
+rewritten. The Codex renderer is the exception: it removes every `mcp_servers`
+table, because one broker entry is what keeps the Codex tool list small. For another JSON
+settings client that stores MCP servers under top-level `mcpServers`, start with:
 
 ```bash
 make profile-snippet NEW_PROFILE=local-client NEW_CLIENT_FORMAT=mcp-settings-json

@@ -85,7 +85,7 @@ def test_make_config_render_apply_preserves_copied_client_settings_and_rolls_bac
     claude_rendered = json.loads(claude_config.read_text(encoding="utf-8"))
     assert claude_rendered["theme"] == "dark"
     assert claude_rendered["permissions"] == {"allow": ["Bash(make test-live)"]}
-    assert set(claude_rendered["mcpServers"]) == {"mcp-broker"}
+    assert set(claude_rendered["mcpServers"]) == {"read-store", "remote-repo", "mcp-broker"}
     assert claude_rendered["mcpServers"]["mcp-broker"]["command"] == str(
         ROOT / "venv-mcp-broker" / "bin" / "mcp-broker-client"
     )

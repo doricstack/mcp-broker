@@ -11,7 +11,7 @@ import re
 from pathlib import Path
 import shutil
 import sys
-from typing import Sequence
+from typing import Any, Sequence
 
 from mcp_broker.codex_app_policy import CodexAppPolicyResult, apply_codex_app_policy
 from mcp_broker.config import BrokerConfig, ClientRenderConfig
@@ -319,21 +319,40 @@ def _strip_trailing_separator_comments(text: str) -> str:
     return "\n".join(lines).rstrip() + "\n" if lines else ""
 
 
+def _merge_broker_entry(
+    preserved: dict[str, Any],
+    entry_name: str,
+    command: str,
+    args: list[str],
+) -> None:
+    """Add the broker entry beside whatever servers the client already has.
+
+    A user-scope client file holds servers this broker does not own. Replacing
+    the whole `mcpServers` object deletes them, so the renderer only ever writes
+    its own entry and leaves the rest as it found them.
+    """
+    servers = preserved.get("mcpServers")
+    if not isinstance(servers, dict):
+        servers = {}
+    servers[entry_name] = {
+        "command": command,
+        "args": args,
+    }
+    preserved["mcpServers"] = servers
+
+
 def _render_claude_json(entry_name: str, command: str, args: list[str], existing_text: str) -> str:
     preserved = json.loads(existing_text) if existing_text.strip() else {}
     if not isinstance(preserved, dict):
         preserved = {}
-    preserved["mcpServers"] = {
-        entry_name: {
-            "command": command,
-            "args": args,
-        }
-    }
+    _merge_broker_entry(preserved, entry_name, command, args)
+    # Not sorted: this is the client's file, and the client writes it in its own
+    # order. Sorting re-shaped every other key for a change the renderer was not
+    # asked to make.
     return (
         json.dumps(
             preserved,
             indent=2,
-            sort_keys=True,
         )
         + "\n"
     )
@@ -354,17 +373,14 @@ def _render_mcp_settings_json(
         if not isinstance(mcp_settings, dict):
             mcp_settings = {}
         preserved["mcp"] = mcp_settings | {"allowed": list(client.mcp_allowed_servers)}
-    preserved["mcpServers"] = {
-        entry_name: {
-            "command": command,
-            "args": args,
-        }
-    }
+    _merge_broker_entry(preserved, entry_name, command, args)
+    # Not sorted: this is the client's file, and the client writes it in its own
+    # order. Sorting re-shaped every other key for a change the renderer was not
+    # asked to make.
     return (
         json.dumps(
             preserved,
             indent=2,
-            sort_keys=True,
         )
         + "\n"
     )

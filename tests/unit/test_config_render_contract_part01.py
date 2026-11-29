@@ -304,7 +304,7 @@ def test_strip_trailing_separator_comments_preserves_leading_blank_lines() -> No
         "\n"
     ) == "\n" 'model = "configured"\n'
 
-def test_render_claude_json_preserves_settings_and_sorts_keys() -> None:
+def test_render_claude_json_preserves_settings_and_keeps_the_clients_order() -> None:
     from mcp_broker.config_render import _render_claude_json
 
     rendered = _render_claude_json(
@@ -319,18 +319,20 @@ def test_render_claude_json_preserves_settings_and_sorts_keys() -> None:
         ),
     )
 
+    # The client's own order, with the broker entry added inside `mcpServers`
+    # where the key already was; the renderer edits its entry and nothing else.
     assert rendered == json.dumps(
         {
-            "mcpServers": {
-                "mcp-broker": {
-                    "args": ["--profile", "codex"],
-                    "command": "mcp-broker-client",
-                }
-            },
             "theme": "dark",
+            "mcpServers": {
+                "direct": {"command": "direct-client"},
+                "mcp-broker": {
+                    "command": "mcp-broker-client",
+                    "args": ["--profile", "codex"],
+                },
+            },
         },
         indent=2,
-        sort_keys=True,
     ) + "\n"
 
 def test_render_mcp_settings_json_preserves_settings_and_allowed_policy() -> None:
@@ -356,19 +358,21 @@ def test_render_mcp_settings_json_preserves_settings_and_allowed_policy() -> Non
         ),
     )
 
+    # The client's own order; `allowed` is appended to the `mcp` object it
+    # already had, and nothing else moves.
     assert rendered == json.dumps(
         {
-            "mcp": {"allowed": ["mcp-broker"], "excluded": ["direct"]},
-            "mcpServers": {
-                "mcp-broker": {
-                    "args": ["--profile", "agy"],
-                    "command": "mcp-broker-client",
-                }
-            },
             "theme": "dark",
+            "mcp": {"excluded": ["direct"], "allowed": ["mcp-broker"]},
+            "mcpServers": {
+                "direct": {"command": "direct-client"},
+                "mcp-broker": {
+                    "command": "mcp-broker-client",
+                    "args": ["--profile", "agy"],
+                },
+            },
         },
         indent=2,
-        sort_keys=True,
     ) + "\n"
 
 def test_render_mcp_settings_json_does_not_create_mcp_policy_without_allowed_servers() -> None:
