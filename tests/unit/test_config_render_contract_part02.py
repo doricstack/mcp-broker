@@ -126,7 +126,7 @@ def test_codex_mcp_table_classifier_handles_root_nested_and_non_mcp_headers() ->
     assert _is_codex_mcp_table("[profiles.dev]") is False
     assert _is_codex_mcp_table("[mcp_serverish]") is False
 
-def test_mcp_settings_json_render_preserves_client_settings_and_replaces_servers(tmp_path: Path) -> None:
+def test_mcp_settings_json_render_keeps_other_servers_and_adds_the_broker(tmp_path: Path) -> None:
     import yaml
 
     from mcp_broker.config import BrokerConfig
@@ -191,6 +191,7 @@ def test_mcp_settings_json_render_preserves_client_settings_and_replaces_servers
     rendered = json.loads(result.rendered_path.read_text(encoding="utf-8"))
     assert rendered == {
         "mcpServers": {
+            "direct-memory": {"command": "memory-mcp"},
             "mcp-broker": {
                 "args": [
                     "--socket-path",
@@ -199,7 +200,7 @@ def test_mcp_settings_json_render_preserves_client_settings_and_replaces_servers
                     "json-chat-client",
                 ],
                 "command": "mcp-broker-client",
-            }
+            },
         },
         "selectedAuthType": "api-key",
     }
@@ -268,6 +269,7 @@ def test_agy_settings_json_apply_writes_allowed_broker_and_backup(tmp_path: Path
     assert rendered == {
         "mcp": {"allowed": ["mcp-broker"], "excluded": ["legacy-direct"]},
         "mcpServers": {
+            "legacy-direct": {"command": "legacy-client"},
             "mcp-broker": {
                 "args": [
                     "--socket-path",
@@ -276,7 +278,7 @@ def test_agy_settings_json_apply_writes_allowed_broker_and_backup(tmp_path: Path
                     "agy",
                 ],
                 "command": "mcp-broker-client",
-            }
+            },
         },
         "theme": "dark",
     }
@@ -331,7 +333,7 @@ def test_render_client_config_uses_explicit_text_encoding_for_reads_and_writes(
     assert target_path in write_paths
     assert missing_backup_path in write_paths
 
-def test_claude_render_preserves_user_settings_replaces_servers_and_records_backup(tmp_path: Path) -> None:
+def test_claude_render_preserves_user_settings_and_other_servers_and_records_backup(tmp_path: Path) -> None:
     import yaml
 
     from mcp_broker.config import BrokerConfig
@@ -391,6 +393,7 @@ def test_claude_render_preserves_user_settings_replaces_servers_and_records_back
     }
     assert json.loads(target_path.read_text(encoding="utf-8")) == {
         "mcpServers": {
+            "legacy-direct": {"command": "legacy-client"},
             "mcp-broker": {
                 "args": [
                     "--socket-path",
@@ -399,10 +402,123 @@ def test_claude_render_preserves_user_settings_replaces_servers_and_records_back
                     "claude",
                 ],
                 "command": "mcp-broker-client",
-            }
+            },
         },
         "theme": "dark",
     }
+
+
+def test_claude_render_replaces_a_stale_broker_entry_and_keeps_the_rest(tmp_path: Path) -> None:
+    import yaml
+
+    from mcp_broker.config import BrokerConfig
+    from mcp_broker.config_render import render_client_config
+
+    runtime_root = tmp_path / "runtime"
+    target_path = tmp_path / "claude.json"
+    target_path.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "mcp-broker": {"command": "stale-client", "args": ["--old"]},
+                    "legacy-direct": {"command": "legacy-client"},
+                },
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    config_path = tmp_path / "broker.yaml"
+    config_path.write_text(
+        yaml.safe_dump(
+            {
+                "runtime": {
+                    "root": str(runtime_root),
+                    "socket_path": str(runtime_root / "sockets" / "broker.sock"),
+                },
+                "clients": {
+                    "claude": {
+                        "format": "claude-json",
+                        "config_path": str(target_path),
+                        "entry_name": "mcp-broker",
+                        "command": "mcp-broker-client",
+                        "args": [
+                            "--socket-path",
+                            "{runtime.socket_path}",
+                            "--profile",
+                            "claude",
+                        ],
+                    },
+                },
+                "upstreams": {},
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+
+    render_client_config(
+        BrokerConfig.from_file(config_path),
+        client_name="claude",
+        dry_run=False,
+        backup_label="20260525T030303Z",
+    )
+
+    assert json.loads(target_path.read_text(encoding="utf-8"))["mcpServers"] == {
+        "mcp-broker": {
+            "args": [
+                "--socket-path",
+                str(runtime_root / "sockets" / "broker.sock"),
+                "--profile",
+                "claude",
+            ],
+            "command": "mcp-broker-client",
+        },
+        "legacy-direct": {"command": "legacy-client"},
+    }
+
+def test_the_claude_render_keeps_the_key_order_the_client_wrote() -> None:
+    """`~/.claude.json` is the client's file, and the client writes it in its own order.
+
+    The renderer edits one entry in a document of over a hundred keys; re-dumping
+    it sorted rewrites the whole file's shape for a change it was not asked to
+    make. The order `json.loads` preserves is the order written back.
+    """
+    from mcp_broker.config_render import _render_claude_json
+
+    existing = '{"zeta": 1, "alpha": {"b": 2, "a": 1}, "middle": 3, "mcpServers": {}}'
+    rendered = _render_claude_json("mcp-broker", "mcp-broker-client", ["--profile", "claude"],
+                                   existing)
+    assert list(json.loads(rendered)) == ["zeta", "alpha", "middle", "mcpServers"], rendered
+    assert list(json.loads(rendered)["alpha"]) == ["b", "a"], rendered
+
+
+@pytest.mark.parametrize("value", [None, [], "text"])
+def test_a_malformed_mcp_servers_section_is_replaced_not_crashed_on(value: object) -> None:
+    """A client file whose `mcpServers` is not an object carries no server to keep.
+
+    The merge reads the section to keep what is there; a null, a list or a string
+    is not a server map, and the render must still write the broker entry rather
+    than fail or carry the malformed value into the client's file.
+    """
+    from mcp_broker.config_render import _render_claude_json
+
+    rendered = json.loads(
+        _render_claude_json(
+            "mcp-broker",
+            "mcp-broker-client",
+            ["--profile", "claude"],
+            json.dumps({"mcpServers": value, "other": 1}),
+        )
+    )
+    assert rendered["mcpServers"] == {
+        "mcp-broker": {
+            "command": "mcp-broker-client",
+            "args": ["--profile", "claude"],
+        }
+    }, rendered
+    assert rendered["other"] == 1, "the rest of the file still comes through"
+
 
 def test_apply_render_creates_nested_override_target_parent(tmp_path: Path) -> None:
     from mcp_broker.config_render import render_client_config
@@ -490,6 +606,7 @@ def test_mcp_settings_json_render_can_write_allowed_mcp_server_policy(tmp_path: 
         "excluded": ["legacy-server"],
     }
     assert rendered["mcpServers"] == {
+        "legacy-server": {"command": "legacy-mcp"},
         "mcp-broker": {
             "args": [
                 "--socket-path",
@@ -498,5 +615,5 @@ def test_mcp_settings_json_render_can_write_allowed_mcp_server_policy(tmp_path: 
                 "local-chat",
             ],
             "command": "mcp-broker-client",
-        }
+        },
     }
