@@ -2,10 +2,13 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 import pytest
+
+from tests.support.upstream_processes import child_that_leads_no_group
 
 
 pytestmark = pytest.mark.journey
@@ -439,23 +442,19 @@ while True:
 @pytest.mark.error_simulation
 def test_upstream_process_lifecycle_marks_failed_when_kill_wait_times_out(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from mcp_broker import upstream_process
     from mcp_broker.config import UpstreamConfig
-    from mcp_broker.upstream_process import UpstreamProcessSupervisor
+    from mcp_broker.upstream_process import KILL_WAIT_SECONDS, UpstreamProcessSupervisor
     from mcp_broker.upstream_state import UpstreamState
 
     worker = tmp_path / "kill_timeout.py"
     ready_file = tmp_path / "kill-timeout-ready.txt"
     worker.write_text(
         """
-import signal
 import sys
 import time
 from pathlib import Path
 
-signal.signal(signal.SIGTERM, signal.SIG_IGN)
 Path(sys.argv[1]).write_text("ready", encoding="utf-8")
 while True:
     time.sleep(0.05)
@@ -478,21 +477,19 @@ while True:
     try:
         supervisor.start()
         assert _wait_for_file_text(ready_file, "ready") == "ready"
-        process = supervisor._process
-        assert process is not None
-        wait_timeouts: list[float | None] = []
+        real_process = supervisor._process
+        # No process survives SIGKILL. A child that leads no group stands where
+        # one would: every group signal misses it, so it outlasts them all.
+        with child_that_leads_no_group() as survivor:
+            supervisor._process = survivor
+            try:
+                with pytest.raises(subprocess.TimeoutExpired) as raised:
+                    supervisor.stop(timeout_seconds=0.0)
+                assert survivor.poll() is None
+            finally:
+                supervisor._process = real_process
 
-        def timeout_wait(timeout: float | None = None) -> int:
-            wait_timeouts.append(timeout)
-            raise subprocess.TimeoutExpired(process.args, timeout)
-
-        with monkeypatch.context() as patch:
-            patch.setattr(upstream_process, "KILL_WAIT_SECONDS", 0.0)
-            patch.setattr(process, "wait", timeout_wait)
-            with pytest.raises(subprocess.TimeoutExpired):
-                supervisor.stop(timeout_seconds=0.0)
-
-        assert wait_timeouts == [0.0, 0.0]
+        assert raised.value.timeout == KILL_WAIT_SECONDS
         assert supervisor.state == UpstreamState.FAILED
         assert UpstreamState.FAILED in supervisor.state_history
         assert '"state": "failed"' in supervisor.state_snapshot_path.read_text(encoding="utf-8")
@@ -504,7 +501,8 @@ def test_upstream_process_lifecycle_stop_cleans_up_child_process_group(
     tmp_path: Path,
 ) -> None:
     from mcp_broker.config import UpstreamConfig
-    from mcp_broker.upstream_process import UpstreamProcessSupervisor, _process_group_members
+    from mcp_broker.process_table import group_members
+    from mcp_broker.upstream_process import UpstreamProcessSupervisor
 
     worker = tmp_path / "parent.py"
     child_pid_file = tmp_path / "child.pid"
@@ -561,7 +559,7 @@ while True:
         assert supervisor.status == "stopped"
         assert not _process_exists(child_pid)
         assert process_group_id is not None
-        assert _process_group_members(process_group_id) == ()
+        assert group_members(process_group_id) == ()
     finally:
         supervisor.stop(timeout_seconds=0.05)
         if child_pid is not None and _process_exists(child_pid):
@@ -595,27 +593,33 @@ def test_upstream_process_lifecycle_fails_if_process_group_verification_finds_me
 
 
 def test_upstream_process_lifecycle_reads_current_process_group_members() -> None:
-    from mcp_broker.upstream_process import _process_group_members
+    from mcp_broker.process_table import group_members
 
-    assert os.getpid() in _process_group_members(os.getpgid(os.getpid()))
+    assert os.getpid() in group_members(os.getpgid(os.getpid()))
+
+
+def test_upstream_process_lifecycle_finds_a_group_that_is_not_a_session() -> None:
+    from mcp_broker.process_table import group_members
+
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        preexec_fn=os.setpgrp,
+    )
+    try:
+        assert os.getsid(process.pid) != process.pid
+        assert group_members(process.pid) == (process.pid,)
+    finally:
+        process.kill()
+        process.wait(timeout=5)
+
+    assert group_members(process.pid) == ()
 
 
 def test_upstream_process_lifecycle_covers_drainer_and_group_edge_branches(
     tmp_path: Path,
 ) -> None:
     from mcp_broker.config import UpstreamConfig
-    from mcp_broker.upstream_process import (
-        UpstreamProcessSupervisor,
-        _parse_process_group_members,
-    )
-
-    class JoinedDrainer:
-        def __init__(self) -> None:
-            self.joined = False
-
-        def join(self, *, timeout: float) -> None:
-            assert timeout > 0
-            self.joined = True
+    from mcp_broker.upstream_process import UpstreamProcessSupervisor
 
     supervisor = UpstreamProcessSupervisor(
         upstream=UpstreamConfig(
@@ -628,13 +632,17 @@ def test_upstream_process_lifecycle_covers_drainer_and_group_edge_branches(
         ),
         runtime_state_dir=tmp_path / "runtime" / "state",
     )
-    drainer = JoinedDrainer()
+    release = threading.Event()
+    drainer = threading.Thread(target=release.wait, kwargs={"timeout": 5}, daemon=True)
+    drainer.start()
     supervisor._stdout_drainer = drainer
     supervisor._stderr_drainer = None
 
+    # The join is still waiting when the drainer ends.
+    threading.Timer(0.05, release.set).start()
     supervisor._join_output_drainers()
 
-    assert drainer.joined is True
+    assert not drainer.is_alive()
     assert supervisor._stdout_drainer is None
     assert supervisor._stderr_drainer is None
 
@@ -647,8 +655,6 @@ def test_upstream_process_lifecycle_covers_drainer_and_group_edge_branches(
 
     supervisor._verify_process_group_stopped(process_group_id)
     supervisor._verify_process_group_stopped(process_group_id, verify_seconds=0.0)
-
-    assert _parse_process_group_members("\n 111\n\n 222\n") == (111, 222)
 
 
 def _process_exists(pid: int) -> bool:

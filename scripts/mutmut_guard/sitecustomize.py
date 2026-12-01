@@ -13,6 +13,12 @@ Only the mutated copies need to come out, and every one of them is imported from
 `<workspace>/mutants`. Keeping everything else loaded removes the second import
 without changing which code the mutants exercise.
 
+It also keeps mutmut's `os.wait()` to the mutants mutmut forked. Tests run
+inside the mutmut process can leave a child there: the forced-failure pass breaks
+the broker's own process helpers, so its cleanup cannot stop the upstream it
+started. mutmut looks every reaped pid up among its mutants, so a stray one
+raised `KeyError` and lost the whole slice.
+
 Loaded through `PYTHONPATH` on the mutmut invocation, not into the repository's
 normal test runs: the guard returns immediately unless `MUTMUT_UNLOAD_GUARD=1`.
 """
@@ -25,6 +31,7 @@ from pathlib import Path
 
 GUARD_ENV_VAR = "MUTMUT_UNLOAD_GUARD"
 MUTATED_SOURCE_DIRECTORY = "mutants"
+MUTMUT_ENTRY_SUFFIX = os.path.join("mutmut", "__main__.py")
 
 
 def _mutants_root() -> str:
@@ -67,9 +74,45 @@ def install() -> bool:
         importlib.invalidate_caches()
 
     code_coverage._unload_modules_not_in = _unload_modules_not_in
-    code_coverage._mcp_broker_unload_narrowed = True
+    code_coverage.__dict__["_mcp_broker_unload_narrowed"] = True
     return True
+
+
+def _called_from_mutmut() -> bool:
+    """True when the caller of the patched function is mutmut's run loop."""
+    return sys._getframe(2).f_code.co_filename.endswith(MUTMUT_ENTRY_SUFFIX)
+
+
+def keep_wait_to_mutants() -> None:
+    """Make mutmut's `os.wait()` return only the children mutmut forked.
+
+    Other callers, including the tests mutmut runs, keep the real behavior. A
+    stray child is still reaped here, and its `Popen` owner reads that as
+    exited. mutmut waits only while a mutant is running, so an empty record means
+    the forks were missed: that wait is left unfiltered and fails loudly instead
+    of discarding mutants.
+    """
+    real_fork, real_wait = os.fork, os.wait
+    mutants: set[int] = set()
+
+    def fork() -> int:
+        pid = real_fork()
+        if pid and _called_from_mutmut():
+            mutants.add(pid)
+        return pid
+
+    def wait() -> tuple[int, int]:
+        if not _called_from_mutmut() or not mutants:
+            return real_wait()
+        while True:
+            pid, status = real_wait()
+            if pid in mutants:
+                mutants.discard(pid)
+                return pid, status
+
+    os.fork, os.wait = fork, wait
 
 
 if os.environ.get(GUARD_ENV_VAR) == "1":
     install()
+    keep_wait_to_mutants()

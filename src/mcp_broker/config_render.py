@@ -14,7 +14,7 @@ import sys
 from typing import Any, Sequence
 
 from mcp_broker.codex_app_policy import CodexAppPolicyResult, apply_codex_app_policy
-from mcp_broker.config import BrokerConfig, ClientRenderConfig
+from mcp_broker.config import BrokerConfig, ClientRenderConfig, UpstreamConfig
 
 
 _TOML_BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
@@ -25,6 +25,8 @@ _LEGACY_CODEX_MCP_COMMENT_MARKERS = (
 CONFIG_RENDER_DESCRIPTION = "Render or roll back MCP client configs"
 TEXT_ENCODING = "utf-8"
 TIMESTAMP_FORMAT = "%Y%m%dT%H%M%SZ"
+# Codex's wait on an MCP tool call when the server table sets none.
+CODEX_DEFAULT_TOOL_TIMEOUT_SEC = 60
 
 
 @dataclass(frozen=True)
@@ -35,6 +37,7 @@ class RenderResult:
     backup_path: Path | None
     dry_run: bool
     codex_apps_policy_result: CodexAppPolicyResult | None = None
+    warnings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -88,6 +91,7 @@ def render_client_config(
         backup_path=backup_path,
         dry_run=dry_run,
         codex_apps_policy_result=policy_result,
+        warnings=_tool_timeout_warnings(config, client),
     )
 
 
@@ -150,6 +154,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     config = BrokerConfig.from_file(Path(args.config))
     result = _run_command(args, config)
+    if isinstance(result, RenderResult):
+        for warning in result.warnings:
+            sys.stderr.write(f"warning: {warning}\n")
     sys.stdout.write(_json_line(result))
     return 0
 
@@ -205,6 +212,62 @@ def _client(config: BrokerConfig, client_name: str) -> ClientRenderConfig:
         raise ValueError(f"unknown client config: {client_name}") from exc
 
 
+def _tool_timeout_warnings(config: BrokerConfig, client: ClientRenderConfig) -> tuple[str, ...]:
+    """Say when Codex would give up on a call before the upstream's own limit."""
+    if client.format != "codex-toml":
+        return ()
+    wait = client.tool_timeout_sec
+    longest_seconds, longest_name = 0, ""
+    for upstream in _reachable_upstreams(config, client):
+        seconds = max([upstream.health.call_timeout_seconds, *upstream.tool_timeouts.values()])
+        if seconds > longest_seconds:
+            longest_seconds, longest_name = seconds, upstream.name
+    key = f"clients.{client.name}.tool_timeout_sec"
+    if wait is None:
+        message = (
+            f"{key} is unset, so Codex applies its default of "
+            f"{CODEX_DEFAULT_TOOL_TIMEOUT_SEC} seconds"
+        )
+        if longest_name:
+            message += f"; upstream {longest_name} allows a call {longest_seconds} seconds"
+        return (message,)
+    if wait >= longest_seconds:
+        return ()
+    return (
+        f"{key} is {wait} seconds, below the {longest_seconds} seconds "
+        f"upstream {longest_name} allows a call; Codex gives up first",
+    )
+
+
+def _reachable_upstreams(config: BrokerConfig, client: ClientRenderConfig) -> list[UpstreamConfig]:
+    """The upstreams this client can call, by name.
+
+    A session in a routed working directory takes that profile in place of the
+    one the client asks for, so every routed profile is reachable too.
+    """
+    requested = _requested_profile(client.args)
+    profiles = {name for name, profile in config.profiles.items() if profile.client_root_match}
+    reachable: list[UpstreamConfig] = []
+    for name in sorted(config.upstreams):
+        upstream = config.upstreams[name]
+        if not upstream.enabled or upstream.mode == "disabled":
+            continue
+        if requested is None or requested in upstream.profiles or profiles & set(upstream.profiles):
+            reachable.append(upstream)
+    return reachable
+
+
+def _requested_profile(args: tuple[str, ...]) -> str | None:
+    """The profile the client shim is started with. The last one given wins."""
+    requested = None
+    for index, arg in enumerate(args):
+        if arg == "--profile" and index + 1 < len(args):
+            requested = args[index + 1]
+        elif arg.startswith("--profile="):
+            requested = arg.removeprefix("--profile=")
+    return requested
+
+
 def _rendered_path(config: BrokerConfig, client: ClientRenderConfig) -> Path:
     suffix = ".toml" if client.format == "codex-toml" else ".json"
     return config.runtime.root / "renders" / f"{client.name}.config{suffix}"
@@ -222,6 +285,7 @@ def _render_text(config: BrokerConfig, client: ClientRenderConfig, *, target_pat
             args,
             existing_text,
             tool_output_token_limits=client.tool_output_token_limits,
+            tool_timeout_sec=client.tool_timeout_sec,
         )
     if client.format == "claude-json":
         return _render_claude_json(client.entry_name, client.command, args, existing_text)
@@ -250,6 +314,7 @@ def _render_codex_toml(
     existing_text: str,
     *,
     tool_output_token_limits: tuple[tuple[str, int], ...] = (),
+    tool_timeout_sec: int | None = None,
 ) -> str:
     escaped_args = ", ".join(_quote_toml(arg) for arg in args)
     server_table = f'mcp_servers."{_escape_toml_string(entry_name)}"'
@@ -258,6 +323,8 @@ def _render_codex_toml(
         f'command = "{_escape_toml_string(command)}"\n'
         f"args = [{escaped_args}]\n"
     )
+    if tool_timeout_sec is not None:
+        broker_entry += f"tool_timeout_sec = {tool_timeout_sec}\n"
     for tool_name, tokens in tool_output_token_limits:
         broker_entry += f"\n[{server_table}.tools.{_toml_key(tool_name)}]\noutput_token_limit = {tokens}\n"
     preserved = _strip_trailing_separator_comments(_strip_codex_mcp_tables(existing_text))

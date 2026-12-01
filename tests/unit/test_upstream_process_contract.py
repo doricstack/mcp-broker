@@ -1,16 +1,15 @@
 import os
 import time
 from pathlib import Path
-from subprocess import CompletedProcess
 from typing import Any
 
 import pytest
+from tests.support.upstream_processes import running_leader
 
-from mcp_broker import upstream_process
 from mcp_broker.config import UpstreamConfig
+from mcp_broker.process_table import group_members
 from mcp_broker.upstream_process import (
     _drain_pipe,
-    _process_group_members,
     _start_drainer,
     _validate_registry_upstream_mode,
 )
@@ -50,24 +49,13 @@ def test_process_output_drainer_flushes_log_before_pipe_closes(tmp_path: Path) -
         thread.join(timeout=1)
 
 
-def test_process_group_members_runs_ps_with_fixed_capture_contract(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls: list[tuple[list[str], dict[str, object]]] = []
+def test_process_group_members_lists_the_group_and_nothing_else() -> None:
+    with running_leader() as leader, running_leader() as other:
+        assert group_members(leader.pid) == (leader.pid,)
+        assert group_members(other.pid) == (other.pid,)
 
-    def fake_run(command: list[str], **kwargs: object) -> CompletedProcess[str]:
-        calls.append((command, kwargs))
-        return CompletedProcess(command, 0, stdout=" 12\n\n 34 \n", stderr="")
-
-    monkeypatch.setattr(upstream_process.subprocess, "run", fake_run)
-
-    assert _process_group_members(9876) == (12, 34)
-    assert calls == [
-        (
-            ["ps", "-o", "pid=", "-g", "9876"],
-            {"check": False, "capture_output": True, "text": True},
-        )
-    ]
+    # Above every kernel's pid limit, so nobody can hold such a number.
+    assert group_members(400_000_000) == ()
 
 
 def test_process_output_drainer_uses_daemon_thread(tmp_path: Path) -> None:

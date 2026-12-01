@@ -4,6 +4,61 @@ All notable public changes will be recorded here.
 
 ## Unreleased
 
+- Stopping a stdio upstream, or restarting one that exited, no longer hangs when
+  a process outside its session still holds its stderr. The thread that reads
+  stderr now owns the pipe and closes it at its end. A reader still held open
+  after the wait is reported as `upstream.stderr_abandoned` and counted in the
+  upstream's health.
+
+- Writing a request to a stdio upstream now ends at the call's timeout. An
+  upstream that stopped reading could block the call, and a stop with it, for
+  good.
+
+- Add `tool_timeout_sec` to `codex-toml` clients. The render writes it on the
+  broker's server table, so Codex waits that many seconds on a broker call
+  instead of its default of 60. Unset writes nothing; the largest value is
+  86400. The render warns, and still writes, when the value is unset or below the
+  longest call timeout among the upstreams the client can reach. The render
+  result gains a `warnings` list.
+
+- The startup reaper signals an orphaned group only when every running member
+  shows the marker the broker put in that upstream's environment. A group it
+  cannot prove is left running, reported, and its record moved to
+  `<name>.unproven-<pid>.json`. macOS withholds the environment of Apple platform
+  binaries, so a group holding one is always left.
+
+- A host without `ps` no longer fails a stop after `SIGTERM`: the upstream is
+  still sent `SIGKILL` and collected. The published image installs `procps`.
+
+- Make every `ps` query answer the same on macOS and Linux. `ps -g` selects by
+  process group on macOS and by session on Linux, so on Linux a group that did
+  not lead a session read as empty; upstreams the broker spawns lead their own
+  session and were found. All lookups now list every process and keep the group
+  and the session it leads, through one function. `ps` runs under the C locale
+  and UTC, because both change its text: a start time read from a shell with
+  another zone could make the reaper kill a live upstream on macOS. Start times
+  recorded by an earlier build are trusted on liveness alone. A failed `ps` no
+  longer reads as a stopped group. Stop and the startup reaper also signal a
+  descendant that took its own group inside an upstream's session.
+
+- Stop the startup reaper from killing a stranger's process group. When the
+  recorded upstream pid now belongs to another process, the record is dropped as
+  stale and nothing is signaled. This was reachable after a broker crash once
+  the system reused the number. When a process holds the number and its start
+  time cannot be read, nothing is signaled and the record is kept.
+
+- Pidfiles and socket records now name the boot they were written in, and the
+  reaper signals only on a record from the current boot. A record from another
+  boot is removed without a signal. A record that names no boot or no marker,
+  which includes every record an earlier build wrote, never signals: it stays
+  while its own upstream process lives and is removed afterwards, so an orphaned
+  group left by an earlier build has to be ended by hand.
+
+- Stop and restart end the whole group of an upstream, including when its
+  leading process had already exited. The leader is left uncollected until the
+  last signal has gone, so the signal cannot reach a process that has since been
+  given the same number. A health snapshot lists the processes once.
+
 - Add `http_headers` to HTTP upstreams. Map a header name to one of the
   upstream's `env` or `env_files` targets, and the broker sends that header on
   every request with the value read from the target. A remote endpoint that

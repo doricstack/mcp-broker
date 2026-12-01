@@ -130,6 +130,22 @@ current models). The renderer writes one
       broker_call_tool: 16000
 ```
 
+For a `codex-toml` client, `tool_timeout_sec` is how many seconds Codex waits
+on one call to the broker entry. Unset, Codex applies its default of 60, which
+ends a longer upstream call even though the broker would still answer it. The
+render warns when the value is unset, or below the longest
+`health.call_timeout_seconds` or `tool_timeouts` value among the upstreams the
+client can reach. Those are the upstreams of the `--profile` in its `args`, plus
+those of every profile with a `client_root_match`, or every upstream when `args`
+names no profile. The warning goes to stderr and to `warnings` in the result,
+and the config is still written. The limits compared are per call, so leave room
+for an upstream that also has to start. The largest value accepted is 86400, one
+day:
+
+```yaml
+    tool_timeout_sec: 900
+```
+
 ## 4. Choose upstream exposure
 
 Add the new profile name to each upstream that should be visible:

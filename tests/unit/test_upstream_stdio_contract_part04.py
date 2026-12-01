@@ -1,31 +1,37 @@
 import io
+import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 from typing import Any, cast
 import pytest
 from tests.support.repo_root import repo_root_for
+from tests.support.upstream_processes import exited_leader, running_leader
 from mcp_broker.config import UpstreamConfig
+from mcp_broker.process_table import wait_for_exit
 from mcp_broker.upstream_process import (
     KILL_WAIT_SECONDS,
     PROCESS_GROUP_VERIFY_SECONDS,
     STOP_TIMEOUT_SECONDS,
 )
+from mcp_broker.stdio_pipes import (
+    read_stderr_chunk,
+    start_stderr_drainer,
+)
+from mcp_broker.stdio_responses import (
+    format_response_error,
+    is_jsonrpc_notification,
+)
 from mcp_broker.upstream_stdio import (
     StdioUpstreamError,
     StdioUpstreamProcess,
     StdioUpstreamTimeout,
-    _close_process_pipes,
-    _format_response_error,
-    _is_jsonrpc_notification,
-    _process_group_id,
-    _process_group_members,
-    _read_stderr_chunk,
-    _signal_process_group,
-    _start_stderr_drainer,
     _wait_for_process_group_stop,
 )
+from mcp_broker.watchdog import sample_process_group
 pytestmark = pytest.mark.unit
 STDIO_HAPPY_PATH_TIMEOUT_SECONDS = 3
 STDIO_ERROR_PATH_TIMEOUT_SECONDS = 3
@@ -75,25 +81,8 @@ class RecordingStdin:
 class FilenoOnly:
     def fileno(self) -> int:
         return 0
-class ExitedProcessWithPipes:
-    def __init__(self, *, stdin: object | None = io.BytesIO()) -> None:
-        self.pid = 999999
-        self.stdin = stdin
-        self.stdout = io.BytesIO()
-        self.stderr = io.BytesIO()
-
-    def poll(self) -> int:
-        return 0
-class RunningProcessForHealth:
-    pid = 999998
-    stdin = io.BytesIO()
-    stdout = io.BytesIO()
-    stderr = io.BytesIO()
-
-    def poll(self) -> None:
-        return None
 class StubbornProcess:
-    pid = 999999
+    pid = 999999999
     stdin = io.BytesIO()
     stdout = io.BytesIO()
     stderr = io.BytesIO()
@@ -114,7 +103,7 @@ class StubbornProcess:
         self.returncode = 0
         return self.returncode
 class NeverExitsProcess:
-    pid = 999997
+    pid = 999999997
     stdin = io.BytesIO()
     stdout = io.BytesIO()
     stderr = io.BytesIO()
@@ -139,10 +128,37 @@ class RecordingDrainer:
 
     def join(self, *, timeout: float) -> None:
         self.join_timeouts.append(timeout)
+
+    def is_alive(self) -> bool:
+        return False
 def _script(tmp_path: Path, name: str, body: str) -> Path:
     path = tmp_path / name
     path.write_text(body.strip() + "\n", encoding="utf-8")
     return path
+
+# Writes what it was started with, then stays up until the broker stops it.
+START_REPORTING_WORKER = """
+import json, os, stat, sys, time
+
+names = ("STATIC_ENV", "PROJECT_DIR", "MCP_BROKER_CLIENT_CWD", "MCP_BROKER_UPSTREAM_STATE_DIR")
+report = {
+    "args": sys.argv[2:],
+    "cwd": os.getcwd(),
+    "pipes": [stat.S_ISFIFO(os.fstat(number).st_mode) for number in (0, 1, 2)],
+    "leads_session": os.getsid(0) == os.getpid(),
+    "env": {name: os.environ[name] for name in names if name in os.environ},
+}
+with open(sys.argv[1] + ".next", "w") as handle:
+    json.dump(report, handle)
+os.replace(sys.argv[1] + ".next", sys.argv[1])
+time.sleep(30)
+"""
+
+def _start_report(path: Path) -> dict[str, object]:
+    deadline = time.monotonic() + 5
+    while not path.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
 
 def test_stdio_upstream_rejects_bad_tools_list_response(tmp_path: Path) -> None:
     script = _script(
@@ -274,41 +290,38 @@ for line in sys.stdin:
     finally:
         client.stop()
 
-def test_stdio_upstream_health_samples_the_running_process_group(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from mcp_broker import upstream_stdio
-
-    sampled_cpu_groups: list[int] = []
-    sampled_memory_groups: list[int] = []
+def test_stdio_upstream_health_samples_the_running_process_group(tmp_path: Path) -> None:
+    resident_mb = 96
+    member = (
+        "import time; held = bytearray(b'1') * (" + str(resident_mb) + " * 1024 * 1024); "
+        "print('ready', flush=True); time.sleep(30)"
+    )
+    leader = (
+        "import subprocess, sys, time; "
+        f"subprocess.Popen([sys.executable, '-c', {member!r}]); time.sleep(30)"
+    )
     client = StdioUpstreamProcess(
         UpstreamConfig(name="fake", command=sys.executable),
         runtime_state_dir=tmp_path / "state",
     )
-    client._process = cast(Any, RunningProcessForHealth())
-    monkeypatch.setattr(upstream_stdio.os, "getpgid", lambda _pid: 1234)
-    monkeypatch.setattr(
-        upstream_stdio,
-        "sample_process_group_cpu_percent",
-        lambda pgid: sampled_cpu_groups.append(pgid) or 12.5,
+    process = subprocess.Popen(
+        [sys.executable, "-c", leader],
+        stdout=subprocess.PIPE,
+        start_new_session=True,
     )
-    monkeypatch.setattr(
-        upstream_stdio,
-        "sample_process_group_memory_mb",
-        lambda pgid: sampled_memory_groups.append(pgid) or 64.0,
-    )
+    client._process = cast(Any, process)
 
-    assert client.health_snapshot() == {
-        "state": "running",
-        "pid": 999998,
-        "cpu_percent": 12.5,
-        "memory_mb": 64.0,
-        "restarts": 0,
-        "last_error": None,
-    }
-    assert sampled_cpu_groups == [1234]
-    assert sampled_memory_groups == [1234]
+    try:
+        assert process.stdout is not None
+        assert process.stdout.readline() == b"ready\n"
+        snapshot = client.health_snapshot()
+        assert snapshot["state"] == "running"
+        assert snapshot["pid"] == process.pid
+        assert isinstance(snapshot["cpu_percent"], float)
+        # The leader alone is far smaller than what its group member holds.
+        assert cast(float, snapshot["memory_mb"]) >= resident_mb
+    finally:
+        client.stop(timeout_seconds=1.0)
 
 def test_stdio_upstream_reports_exited_status_and_restarts(tmp_path: Path) -> None:
     script = _script(
@@ -370,34 +383,18 @@ time.sleep(30)
 
 def test_stdio_upstream_start_uses_subprocess_contract_and_session_environment(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from mcp_broker import upstream_stdio
-
-    calls: list[dict[str, object]] = []
-
-    class StartedProcess:
-        pid = 999998
-        stdin = io.BytesIO()
-        stdout = io.BytesIO()
-        stderr = io.BytesIO()
-
-        def poll(self) -> None:
-            return None
-
-    def fake_popen(args: list[str], **kwargs: object) -> StartedProcess:
-        calls.append({"args": args, **kwargs})
-        return StartedProcess()
-
-    monkeypatch.setattr(upstream_stdio.subprocess, "Popen", fake_popen)
-    monkeypatch.setenv("CONFIGURED_VALUE", "configured")
+    worker = _script(tmp_path, "report_start.py", START_REPORTING_WORKER)
+    report_path = tmp_path / "start-report.json"
+    work = tmp_path / "work"
+    work.mkdir()
     client = StdioUpstreamProcess(
         UpstreamConfig(
             name="fake",
-            command="/bin/fake",
-            args=["--serve"],
-            working_dir=tmp_path / "work",
-            env={"STATIC_ENV": "CONFIGURED_VALUE"},
+            command=sys.executable,
+            args=[str(worker), str(report_path), "--serve"],
+            working_dir=work,
+            env={"STATIC_ENV": "HOME"},
             session_env={"PROJECT_DIR": "client_cwd"},
         ),
         runtime_state_dir=tmp_path / "state",
@@ -406,56 +403,47 @@ def test_stdio_upstream_start_uses_subprocess_contract_and_session_environment(
     client._initialized = True
     client._stdout_buffer = b'{"stale": true}\n'
 
-    client.ensure_running()
+    try:
+        client.ensure_running()
+        report = _start_report(report_path)
+    finally:
+        client.stop(timeout_seconds=1.0)
 
-    assert len(calls) == 1
-    call = calls[0]
-    env = cast(dict[str, str], call["env"])
-    assert call["args"] == ["/bin/fake", "--serve"]
-    assert call["cwd"] == tmp_path / "work"
-    assert call["stdin"] is subprocess.PIPE
-    assert call["stdout"] is subprocess.PIPE
-    assert call["stderr"] is subprocess.PIPE
-    assert call["start_new_session"] is True
-    assert env["STATIC_ENV"] == "configured"
-    assert env["PROJECT_DIR"] == str(tmp_path / "project")
-    assert env["MCP_BROKER_CLIENT_CWD"] == str(tmp_path / "project")
-    assert env["MCP_BROKER_UPSTREAM_STATE_DIR"] == str(tmp_path / "state" / "upstreams" / "fake")
+    assert report["args"] == ["--serve"]
+    assert Path(cast(str, report["cwd"])).resolve() == work.resolve()
+    assert report["pipes"] == [True, True, True]
+    assert report["leads_session"] is True
+    assert report["env"] == {
+        "STATIC_ENV": os.environ["HOME"],
+        "PROJECT_DIR": str(tmp_path / "project"),
+        "MCP_BROKER_CLIENT_CWD": str(tmp_path / "project"),
+        "MCP_BROKER_UPSTREAM_STATE_DIR": str(tmp_path / "state" / "upstreams" / "fake"),
+    }
     assert (tmp_path / "state" / "upstreams" / "fake").is_dir()
     assert client._initialized is False
     assert client._stdout_buffer == b""
 
 def test_stdio_upstream_start_defaults_missing_client_cwd_to_empty_string(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from mcp_broker import upstream_stdio
-
-    calls: list[dict[str, object]] = []
-
-    class StartedProcess:
-        pid = 999998
-        stdin = io.BytesIO()
-        stdout = io.BytesIO()
-        stderr = io.BytesIO()
-
-        def poll(self) -> None:
-            return None
-
-    def fake_popen(args: list[str], **kwargs: object) -> StartedProcess:
-        calls.append({"args": args, **kwargs})
-        return StartedProcess()
-
-    monkeypatch.setattr(upstream_stdio.subprocess, "Popen", fake_popen)
+    worker = _script(tmp_path, "report_start.py", START_REPORTING_WORKER)
+    report_path = tmp_path / "start-report.json"
     client = StdioUpstreamProcess(
-        UpstreamConfig(name="fake", command="/bin/fake"),
+        UpstreamConfig(
+            name="fake",
+            command=sys.executable,
+            args=[str(worker), str(report_path)],
+        ),
         runtime_state_dir=tmp_path / "state",
     )
 
-    client.ensure_running()
+    try:
+        client.ensure_running()
+        report = _start_report(report_path)
+    finally:
+        client.stop(timeout_seconds=1.0)
 
-    env = cast(dict[str, str], calls[0]["env"])
-    assert env["MCP_BROKER_CLIENT_CWD"] == ""
+    assert cast(dict[str, str], report["env"])["MCP_BROKER_CLIENT_CWD"] == ""
 
 def test_stdio_upstream_start_fails_when_stderr_pipe_is_missing(
     tmp_path: Path,
@@ -464,7 +452,7 @@ def test_stdio_upstream_start_fails_when_stderr_pipe_is_missing(
     from mcp_broker import upstream_stdio
 
     class StartedProcess:
-        pid = 999998
+        pid = 999999998
         stdin = io.BytesIO()
         stdout = io.BytesIO()
         stderr = None
@@ -486,29 +474,20 @@ def test_stdio_upstream_start_fails_when_stderr_pipe_is_missing(
 
     assert client._stderr_drainer is None
 
-def test_stdio_upstream_restart_emits_restart_event(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from mcp_broker import upstream_stdio
-
+def test_stdio_upstream_restart_emits_restart_event(tmp_path: Path) -> None:
     events: list[dict[str, object]] = []
     client = StdioUpstreamProcess(
-        UpstreamConfig(name="fake", command=sys.executable),
+        UpstreamConfig(name="fake", command=str(tmp_path / "absent")),
         runtime_state_dir=tmp_path / "state",
         event_logger=lambda event, upstream, fields: events.append(
             {"event": event, "upstream": upstream} | fields
         ),
     )
-    client._process = cast(Any, ExitedProcessWithPipes())
-    monkeypatch.setattr(
-        upstream_stdio.subprocess,
-        "Popen",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("spawn failed")),
-    )
 
-    with pytest.raises(StdioUpstreamError, match="upstream failed to start: fake: spawn failed"):
-        client._start()
+    with exited_leader() as process:
+        client._process = process
+        with pytest.raises(StdioUpstreamError, match="upstream failed to start: fake: .*absent"):
+            client._start()
 
     assert {
         "event": "upstream.restart",
@@ -523,30 +502,24 @@ def test_stdio_upstream_restart_emits_restart_event(
 
 def test_stdio_upstream_restart_preserves_incremental_restart_count_after_failure(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from mcp_broker import upstream_stdio
-
     events: list[dict[str, object]] = []
     client = StdioUpstreamProcess(
-        UpstreamConfig(name="fake", command=sys.executable),
+        UpstreamConfig(name="fake", command=str(tmp_path / "absent")),
         runtime_state_dir=tmp_path / "state",
         event_logger=lambda event, upstream, fields: events.append(
             {"event": event, "upstream": upstream} | fields
         ),
     )
     drainer = RecordingDrainer()
-    client._process = cast(Any, ExitedProcessWithPipes())
     client._stderr_drainer = drainer
     client._restart_count = 4
-    monkeypatch.setattr(
-        upstream_stdio.subprocess,
-        "Popen",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("spawn failed")),
-    )
 
-    with pytest.raises(StdioUpstreamError, match="upstream failed to start: fake: spawn failed"):
-        client._start()
+    with exited_leader() as process:
+        client._process = process
+        with pytest.raises(StdioUpstreamError, match="upstream failed to start: fake: .*absent"):
+            client._start()
+        assert process.returncode == 0
 
     assert drainer.join_timeouts == [KILL_WAIT_SECONDS]
     assert client._stderr_drainer is None
@@ -618,28 +591,30 @@ def test_stdio_upstream_maps_start_failure(tmp_path: Path) -> None:
     assert "upstream failed to start: fake" in str(client.health_snapshot()["last_error"])
 
 @pytest.mark.error_simulation
-def test_stdio_upstream_health_handles_stale_pid(
+def test_stdio_upstream_health_handles_a_leader_that_exits_while_sampled(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from mcp_broker import upstream_stdio
-
     client = StdioUpstreamProcess(
         UpstreamConfig(name="fake", command=sys.executable),
         runtime_state_dir=tmp_path / "state",
     )
-    client._process = cast(Any, RunningProcessForHealth())
-    monkeypatch.setattr(
-        upstream_stdio.os,
-        "getpgid",
-        lambda _pid: (_ for _ in ()).throw(ProcessLookupError),
-    )
+    with running_leader() as process:
+        client._process = process
 
-    assert client.health_snapshot() == {
-        "state": "exited",
-        "pid": None,
-        "cpu_percent": None,
-        "memory_mb": None,
-        "restarts": 0,
-        "last_error": None,
-    }
+        def leader_exits_during_the_sample(group: int) -> tuple[float, float | None]:
+            sample = sample_process_group(group)
+            process.kill()
+            assert wait_for_exit(process, 5)
+            return sample
+
+        try:
+            assert client.health_snapshot(sampler=leader_exits_during_the_sample) == {
+                "state": "exited",
+                "pid": None,
+                "cpu_percent": None,
+                "memory_mb": None,
+                "restarts": 0,
+                "last_error": None,
+            }
+        finally:
+            client.stop()

@@ -350,68 +350,34 @@ def test_upstream_watchdog_startup_failure_stops_process_and_enters_backoff(
     assert supervisor.pid is None
 
 
-def test_upstream_watchdog_samples_process_group_cpu_percent() -> None:
-    from mcp_broker.watchdog import sample_process_group_cpu_percent
-
-    result = subprocess.CompletedProcess(
-        args=["ps"],
-        returncode=0,
-        stdout=" 10.5\n 2.0\n",
-        stderr="",
-    )
-
-    assert sample_process_group_cpu_percent(12345, runner=lambda _command: result) == 12.5
-
-
-def test_upstream_watchdog_cpu_sampler_handles_missing_process_group() -> None:
-    from mcp_broker.watchdog import sample_process_group_cpu_percent
-
-    result = subprocess.CompletedProcess(
-        args=["ps"],
-        returncode=1,
-        stdout="",
-        stderr="",
-    )
-
-    assert sample_process_group_cpu_percent(12345, runner=lambda _command: result) == 0.0
-
-
 def test_upstream_watchdog_cpu_sampler_runs_ps_for_real_process_group() -> None:
     from mcp_broker.watchdog import sample_process_group_cpu_percent
 
     assert sample_process_group_cpu_percent(os.getpgrp()) >= 0.0
 
 
-def test_upstream_watchdog_samples_process_group_memory_mb() -> None:
-    from mcp_broker.watchdog import sample_process_group_memory_mb
-
-    result = subprocess.CompletedProcess(
-        args=["ps"],
-        returncode=0,
-        stdout=" 1024\n 2048\n",
-        stderr="",
-    )
-
-    assert sample_process_group_memory_mb(12345, runner=lambda _command: result) == 3.0
-
-
-def test_upstream_watchdog_memory_sampler_handles_missing_process_group() -> None:
-    from mcp_broker.watchdog import sample_process_group_memory_mb
-
-    result = subprocess.CompletedProcess(
-        args=["ps"],
-        returncode=1,
-        stdout="",
-        stderr="",
-    )
-
-    assert sample_process_group_memory_mb(12345, runner=lambda _command: result) is None
-
-
 def test_upstream_watchdog_memory_sampler_runs_ps_for_real_process_group() -> None:
     from mcp_broker.watchdog import sample_process_group_memory_mb
 
     assert sample_process_group_memory_mb(os.getpgrp()) is not None
+
+
+def test_upstream_watchdog_samples_a_group_that_is_not_a_session() -> None:
+    from mcp_broker.watchdog import sample_process_group_memory_mb
+
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        preexec_fn=os.setpgrp,
+    )
+    try:
+        assert os.getsid(process.pid) != process.pid
+        memory_mb = sample_process_group_memory_mb(process.pid)
+        assert memory_mb is not None and memory_mb > 0
+    finally:
+        process.kill()
+        process.wait(timeout=5)
+
+    assert sample_process_group_memory_mb(process.pid) is None
 
 
 def _build_sleeping_supervisor(

@@ -1,0 +1,477 @@
+"""What one reap removes, keeps and signals, against real processes and files."""
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from functools import partial
+from pathlib import Path
+
+import pytest
+from tests.support.upstream_processes import finished_pid, marked_leader, running_leader
+
+from mcp_broker import runtime_reaper
+from mcp_broker.process_table import live_members, wait_for_exit
+from mcp_broker.runtime_reaper import (
+    ReapReport,
+    RuntimePaths,
+    RuntimeReaper,
+    write_process_metadata,
+    write_socket_metadata,
+)
+
+
+pytestmark = [pytest.mark.unit, pytest.mark.error_simulation]
+
+# Above every kernel's pid limit, so nobody can hold such a number.
+NEVER_ISSUED = 400_000_000
+MARK = "reap-contract-upstream"
+ANOTHER_START = "utc:Fri Sep 18 10:25:52 2026"
+
+
+def _paths(tmp_path: Path) -> RuntimePaths:
+    paths = RuntimePaths.from_root(tmp_path / "runtime")
+    paths.ensure()
+    return paths
+
+
+def _read_then_remove(target: Path) -> runtime_reaper.MetadataReader:
+    """The real reader, with the record removed behind it as a second reaper would."""
+
+    def read(metadata_path: Path) -> dict[str, object]:
+        payload = runtime_reaper._read_metadata(metadata_path)
+        if metadata_path == target:
+            target.unlink()
+        return payload
+
+    return read
+
+
+def _upstream_record(
+    paths: RuntimePaths,
+    pid: int,
+    *,
+    broker_pid: int,
+    **changes: object,
+) -> Path:
+    """The record the writer makes, then changed as the test needs."""
+    metadata_path = write_process_metadata(
+        paths,
+        name="upstream",
+        pid=pid,
+        process_group_id=pid,
+        broker_pid=broker_pid,
+        marker=MARK,
+    )
+    payload = json.loads(metadata_path.read_text(encoding="utf-8"))
+    metadata_path.write_text(json.dumps({**payload, **changes}), encoding="utf-8")
+    return metadata_path
+
+
+def _socket_record(paths: RuntimePaths, socket_name: str, pid: int, **changes: object) -> Path:
+    socket_path = paths.sockets_dir / socket_name
+    socket_path.touch()
+    metadata_path = write_socket_metadata(paths, socket_name=socket_name, pid=pid, broker_pid=pid)
+    payload = json.loads(metadata_path.read_text(encoding="utf-8"))
+    metadata_path.write_text(json.dumps({**payload, **changes}), encoding="utf-8")
+    return metadata_path
+
+
+def test_a_group_is_signaled_only_once_its_recorded_broker_has_gone(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    with marked_leader(MARK) as upstream, running_leader() as broker:
+        metadata_path = _upstream_record(paths, upstream.pid, broker_pid=broker.pid)
+
+        assert RuntimeReaper(paths).reap() == ReapReport()
+        assert metadata_path.exists()
+        assert upstream.poll() is None
+
+        broker.kill()
+        broker.wait(timeout=5)
+
+        assert RuntimeReaper(paths).reap() == ReapReport(killed_orphans=("upstream",))
+        assert upstream.wait(timeout=5) == -9
+        assert not metadata_path.exists()
+
+
+def test_runtime_reaper_falls_back_to_pid_for_legacy_upstream_metadata(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    metadata_path = paths.upstream_pid_dir / "legacy.json"
+    metadata_path.write_text(
+        json.dumps({"name": "legacy", "owner": "mcp-broker", "pid": NEVER_ISSUED + 777}),
+        encoding="utf-8",
+    )
+
+    report = RuntimeReaper(paths).reap()
+
+    assert report == ReapReport(stale_pidfiles=("legacy",))
+    assert not metadata_path.exists()
+
+
+def test_runtime_reaper_pidfile_cleanup_tolerates_concurrent_orphan_unlink(
+    tmp_path: Path,
+) -> None:
+    paths = _paths(tmp_path)
+    with marked_leader(MARK) as upstream:
+        metadata_path = _upstream_record(paths, upstream.pid, broker_pid=finished_pid())
+
+        report = RuntimeReaper(paths, read_metadata=_read_then_remove(metadata_path)).reap()
+
+        assert report == ReapReport(killed_orphans=("upstream",))
+        assert upstream.wait(timeout=5) == -9
+    assert not metadata_path.exists()
+
+
+def test_runtime_reaper_pidfile_cleanup_tolerates_concurrent_stale_unlink(
+    tmp_path: Path,
+) -> None:
+    paths = _paths(tmp_path)
+    metadata_path = _upstream_record(paths, NEVER_ISSUED + 111, broker_pid=NEVER_ISSUED + 222)
+
+    report = RuntimeReaper(paths, read_metadata=_read_then_remove(metadata_path)).reap()
+
+    assert report == ReapReport(stale_pidfiles=("upstream",))
+    assert not metadata_path.exists()
+
+
+def test_runtime_reaper_skips_non_owned_upstream_and_socket_metadata(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    foreign_pid = paths.upstream_pid_dir / "foreign.json"
+    foreign_socket_metadata = paths.socket_owner_dir / "foreign.sock.json"
+    foreign_socket = paths.sockets_dir / "foreign.sock"
+    foreign_pid.write_text(
+        json.dumps({"name": "foreign", "owner": "other-owner", "pid": NEVER_ISSUED + 888}),
+        encoding="utf-8",
+    )
+    foreign_socket_metadata.write_text(
+        json.dumps(
+            {"owner": "other-owner", "pid": NEVER_ISSUED + 999, "socket_name": "foreign.sock"}
+        ),
+        encoding="utf-8",
+    )
+    foreign_socket.write_text("foreign socket placeholder", encoding="utf-8")
+
+    report = RuntimeReaper(paths).reap()
+
+    assert report == ReapReport()
+    assert foreign_pid.exists()
+    assert foreign_socket_metadata.exists()
+    assert foreign_socket.exists()
+
+
+def test_runtime_reaper_foreign_upstream_metadata_does_not_block_owned_cleanup(
+    tmp_path: Path,
+) -> None:
+    paths = _paths(tmp_path)
+    foreign_pid = paths.upstream_pid_dir / "aaa-foreign.json"
+    owned_pid = paths.upstream_pid_dir / "bbb-owned.json"
+    foreign_pid.write_text(
+        json.dumps({"name": "foreign", "owner": "other-owner", "pid": NEVER_ISSUED + 888}),
+        encoding="utf-8",
+    )
+    owned_pid.write_text(
+        json.dumps({"name": "owned", "owner": "mcp-broker", "pid": NEVER_ISSUED + 999}),
+        encoding="utf-8",
+    )
+
+    report = RuntimeReaper(paths).reap()
+
+    assert report.stale_pidfiles == ("owned",)
+    assert foreign_pid.exists()
+    assert not owned_pid.exists()
+
+
+def test_runtime_reaper_foreign_socket_metadata_does_not_block_owned_cleanup(
+    tmp_path: Path,
+) -> None:
+    paths = _paths(tmp_path)
+    foreign_metadata = paths.socket_owner_dir / "aaa-foreign.sock.json"
+    foreign_metadata.write_text(
+        json.dumps(
+            {"owner": "other-owner", "pid": NEVER_ISSUED + 888, "socket_name": "aaa-foreign.sock"}
+        ),
+        encoding="utf-8",
+    )
+    owned_metadata = _socket_record(paths, "bbb-owned.sock", NEVER_ISSUED + 999)
+
+    report = RuntimeReaper(paths).reap()
+
+    assert report.stale_sockets == ("bbb-owned.sock",)
+    assert foreign_metadata.exists()
+    assert not owned_metadata.exists()
+    assert not (paths.sockets_dir / "bbb-owned.sock").exists()
+
+
+def test_runtime_reaper_reports_resources_in_stable_sorted_order(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    for number, name in ((910, "zeta"), (810, "alpha")):
+        (paths.upstream_pid_dir / f"{name}.json").write_text(
+            json.dumps({"name": name, "owner": "mcp-broker", "pid": NEVER_ISSUED + number}),
+            encoding="utf-8",
+        )
+    _socket_record(paths, "zeta.sock", NEVER_ISSUED + 701)
+    _socket_record(paths, "alpha.sock", NEVER_ISSUED + 601)
+
+    report = RuntimeReaper(paths).reap()
+
+    assert report.stale_pidfiles == ("alpha", "zeta")
+    assert report.stale_sockets == ("alpha.sock", "zeta.sock")
+
+
+def test_runtime_reaper_socket_cleanup_tolerates_concurrent_metadata_unlink(
+    tmp_path: Path,
+) -> None:
+    paths = _paths(tmp_path)
+    metadata_path = _socket_record(paths, "broker.sock", NEVER_ISSUED + 444)
+
+    report = RuntimeReaper(paths, read_metadata=_read_then_remove(metadata_path)).reap()
+
+    assert report == ReapReport(stale_sockets=("broker.sock",))
+    assert not (paths.sockets_dir / "broker.sock").exists()
+    assert not metadata_path.exists()
+
+
+def test_a_stale_record_whose_socket_has_already_gone_is_still_removed(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    metadata_path = _socket_record(paths, "broker.sock", NEVER_ISSUED + 444)
+    (paths.sockets_dir / "broker.sock").unlink()
+
+    report = RuntimeReaper(paths).reap()
+
+    assert report == ReapReport(stale_sockets=("broker.sock",))
+    assert not metadata_path.exists()
+
+
+def test_runtime_reaper_live_socket_does_not_block_later_stale_socket(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    live_metadata = _socket_record(paths, "aaa-live.sock", os.getpid())
+    stale_metadata = _socket_record(paths, "zzz-stale.sock", NEVER_ISSUED + 202)
+    live_payload = live_metadata.read_bytes()
+
+    report = RuntimeReaper(paths).reap()
+
+    assert report == ReapReport(stale_sockets=("zzz-stale.sock",))
+    assert (paths.sockets_dir / "aaa-live.sock").exists()
+    assert live_metadata.read_bytes() == live_payload
+    assert not (paths.sockets_dir / "zzz-stale.sock").exists()
+    assert not stale_metadata.exists()
+
+
+class TestPidIdentity:
+    """A live pid number is not proof that the recorded process still holds it."""
+
+    def test_a_recycled_upstream_pid_is_reaped_and_not_signaled(self, tmp_path: Path) -> None:
+        paths = _paths(tmp_path)
+        with marked_leader(MARK) as holder:
+            metadata_path = _upstream_record(
+                paths, holder.pid, broker_pid=finished_pid(), start_time=ANOTHER_START
+            )
+
+            report = RuntimeReaper(paths).reap()
+
+            assert report == ReapReport(stale_pidfiles=("upstream",))
+            assert not metadata_path.exists()
+            assert holder.poll() is None
+
+    def test_a_recycled_broker_pid_does_not_hide_a_live_orphan_group(
+        self, tmp_path: Path
+    ) -> None:
+        paths = _paths(tmp_path)
+        # The broker's recorded pid now belongs to something else entirely.
+        with marked_leader(MARK) as upstream, running_leader() as holder:
+            metadata_path = _upstream_record(
+                paths, upstream.pid, broker_pid=holder.pid, broker_start_time=ANOTHER_START
+            )
+
+            report = RuntimeReaper(paths).reap()
+
+            assert report == ReapReport(killed_orphans=("upstream",))
+            assert upstream.wait(timeout=5) == -9
+            assert holder.poll() is None
+            assert not metadata_path.exists()
+
+    def test_a_matching_identity_protects_the_live_upstream(self, tmp_path: Path) -> None:
+        paths = _paths(tmp_path)
+        with marked_leader(MARK) as upstream:
+            metadata_path = _upstream_record(paths, upstream.pid, broker_pid=os.getpid())
+
+            assert RuntimeReaper(paths).reap() == ReapReport()
+            assert metadata_path.exists()
+            assert upstream.poll() is None
+
+    def test_an_unreadable_identity_keeps_the_liveness_behavior(self, tmp_path: Path) -> None:
+        """Never destroy runtime state on a platform that cannot answer."""
+        assert runtime_reaper._pid_still_owns_metadata(
+            os.getpid(), ANOTHER_START, reader=partial(runtime_reaper._linux_start_time, proc_root=tmp_path)
+        )
+
+    def test_legacy_metadata_without_identity_still_trusts_a_live_pid(
+        self, tmp_path: Path
+    ) -> None:
+        """Files written before identity existed must stay reapable and safe."""
+        paths = _paths(tmp_path)
+        metadata_path = paths.upstream_pid_dir / "legacy-live.json"
+        metadata_path.write_text(
+            json.dumps({"name": "legacy-live", "owner": "mcp-broker", "pid": os.getpid()}),
+            encoding="utf-8",
+        )
+
+        assert RuntimeReaper(paths).reap() == ReapReport()
+        assert metadata_path.exists()
+
+    def test_a_recycled_socket_pid_removes_the_socket(self, tmp_path: Path) -> None:
+        paths = _paths(tmp_path)
+        metadata_path = _socket_record(paths, "broker.sock", os.getpid(), start_time=ANOTHER_START)
+
+        report = RuntimeReaper(paths).reap()
+
+        assert report == ReapReport(stale_sockets=("broker.sock",))
+        assert not (paths.sockets_dir / "broker.sock").exists()
+        assert not metadata_path.exists()
+
+    def test_a_matching_socket_identity_keeps_the_socket(self, tmp_path: Path) -> None:
+        paths = _paths(tmp_path)
+        metadata_path = _socket_record(paths, "broker.sock", os.getpid())
+
+        assert RuntimeReaper(paths).reap() == ReapReport()
+        assert (paths.sockets_dir / "broker.sock").exists()
+        assert metadata_path.exists()
+
+
+def test_a_group_that_is_only_an_uncollected_leader_is_not_signaled(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    with marked_leader(MARK) as upstream:
+        metadata_path = _upstream_record(paths, upstream.pid, broker_pid=finished_pid())
+        upstream.kill()
+        assert wait_for_exit(upstream, 5)
+
+        assert RuntimeReaper(paths).reap() == ReapReport()
+        assert metadata_path.exists()
+
+    assert RuntimeReaper(paths).reap() == ReapReport(stale_pidfiles=("upstream",))
+    assert not metadata_path.exists()
+
+
+def _stale_record(paths: RuntimePaths, name: str) -> Path:
+    metadata_path = paths.upstream_pid_dir / f"{name}.json"
+    metadata_path.write_text(
+        json.dumps({"name": name, "owner": "mcp-broker", "pid": NEVER_ISSUED + 303}),
+        encoding="utf-8",
+    )
+    return metadata_path
+
+
+def test_a_record_naming_a_group_its_leader_does_not_lead_signals_nothing(
+    tmp_path: Path,
+) -> None:
+    paths = _paths(tmp_path)
+    with marked_leader(MARK) as upstream:
+        metadata_path = _upstream_record(
+            paths, upstream.pid, broker_pid=finished_pid(), process_group_id=NEVER_ISSUED
+        )
+
+        assert RuntimeReaper(paths).reap() == ReapReport()
+        assert metadata_path.exists()
+        assert upstream.poll() is None
+
+
+def test_a_record_from_another_boot_is_removed_and_signals_nothing(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    with marked_leader(MARK) as upstream:
+        metadata_path = _upstream_record(
+            paths, upstream.pid, broker_pid=finished_pid(), boot_id="another-boot"
+        )
+
+        assert RuntimeReaper(paths).reap() == ReapReport(stale_pidfiles=("upstream",))
+        assert not metadata_path.exists()
+        assert upstream.poll() is None
+
+
+def test_a_group_left_unproven_does_not_stop_the_records_after_it(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    with marked_leader(MARK) as upstream:
+        _upstream_record(
+            paths, upstream.pid, broker_pid=finished_pid(), marker="a-mark-nobody-shows"
+        )
+        later = _stale_record(paths, "zzz-later")
+
+        report = RuntimeReaper(paths).reap()
+
+        assert report == ReapReport(stale_pidfiles=("zzz-later",), unproven_orphans=("upstream",))
+        assert not later.exists()
+        assert upstream.poll() is None
+
+
+def test_a_killed_group_does_not_stop_the_records_after_it(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    with marked_leader(MARK) as upstream:
+        _upstream_record(paths, upstream.pid, broker_pid=finished_pid())
+        later = _stale_record(paths, "zzz-later")
+
+        report = RuntimeReaper(paths).reap()
+
+        assert report == ReapReport(stale_pidfiles=("zzz-later",), killed_orphans=("upstream",))
+        assert upstream.wait(timeout=5) == -9
+        assert not later.exists()
+
+
+# A leader, and a member of its session that has taken a process group of its own.
+_LEADER_WITH_STRAY = """
+import os, subprocess, sys, time
+quiet = subprocess.DEVNULL
+stray = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'],
+                         preexec_fn=os.setpgrp, stdin=quiet, stdout=quiet, stderr=quiet)
+print(stray.pid, flush=True)
+time.sleep(30)
+"""
+
+
+def _stays_running(group_leader: int, seconds: float) -> bool:
+    """False as soon as the leader of its own group is no longer live."""
+    deadline = time.monotonic() + seconds
+    while group_leader in (live_members(group_leader) or ()):
+        if time.monotonic() >= deadline:
+            return True
+        time.sleep(0.02)
+    return False
+
+
+@contextmanager
+def _leader_with_stray() -> Iterator[tuple[subprocess.Popen[bytes], int]]:
+    leader = subprocess.Popen(
+        [sys.executable, "-c", _LEADER_WITH_STRAY],
+        stdout=subprocess.PIPE,
+        start_new_session=True,
+    )
+    stdout = leader.stdout
+    assert stdout is not None
+    stray = 0
+    try:
+        stray = int(stdout.readline())
+        yield leader, stray
+    finally:
+        if stray and _stays_running(stray, 0):
+            os.kill(stray, signal.SIGKILL)
+        leader.kill()
+        leader.wait(timeout=5)
+        stdout.close()
+
+
+def test_a_stray_whose_mark_was_not_read_survives_the_group_kill() -> None:
+    with _leader_with_stray() as (leader, stray):
+        runtime_reaper._kill_members(leader.pid, (leader.pid,))
+
+        assert leader.wait(timeout=5) == -9
+        assert _stays_running(stray, 0.5)
+
+
+def test_a_stray_whose_mark_was_read_dies_with_the_group() -> None:
+    with _leader_with_stray() as (leader, stray):
+        runtime_reaper._kill_members(leader.pid, (leader.pid, stray))
+
+        assert leader.wait(timeout=5) == -9
+        assert not _stays_running(stray, 5)

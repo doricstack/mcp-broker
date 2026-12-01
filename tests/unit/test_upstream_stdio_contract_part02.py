@@ -7,18 +7,18 @@ import pytest
 from mcp_broker import __version__
 from mcp_broker.config import UpstreamConfig
 from mcp_broker.protocol import SUPPORTED_PROTOCOL_VERSIONS
+from mcp_broker.stdio_pipes import (
+    read_stderr_chunk,
+    start_stderr_drainer,
+)
+from mcp_broker.stdio_responses import (
+    format_response_error,
+    is_jsonrpc_notification,
+)
 from mcp_broker.upstream_stdio import (
     StdioUpstreamError,
     StdioUpstreamProcess,
     StdioUpstreamTimeout,
-    _close_process_pipes,
-    _format_response_error,
-    _is_jsonrpc_notification,
-    _process_group_id,
-    _process_group_members,
-    _read_stderr_chunk,
-    _signal_process_group,
-    _start_stderr_drainer,
     _wait_for_process_group_stop,
 )
 pytestmark = pytest.mark.unit
@@ -51,7 +51,7 @@ class FilenoOnly:
         return 0
 class ExitedProcessWithPipes:
     def __init__(self, *, stdin: object | None = io.BytesIO()) -> None:
-        self.pid = 999999
+        self.pid = 999999999
         self.stdin = stdin
         self.stdout = io.BytesIO()
         self.stderr = io.BytesIO()
@@ -59,7 +59,7 @@ class ExitedProcessWithPipes:
     def poll(self) -> int:
         return 0
 class RunningProcessForHealth:
-    pid = 999998
+    pid = 999999998
     stdin = io.BytesIO()
     stdout = io.BytesIO()
     stderr = io.BytesIO()
@@ -67,7 +67,7 @@ class RunningProcessForHealth:
     def poll(self) -> None:
         return None
 class StubbornProcess:
-    pid = 999999
+    pid = 999999999
     stdin = io.BytesIO()
     stdout = io.BytesIO()
     stderr = io.BytesIO()
@@ -88,7 +88,7 @@ class StubbornProcess:
         self.returncode = 0
         return self.returncode
 class NeverExitsProcess:
-    pid = 999997
+    pid = 999999997
     stdin = io.BytesIO()
     stdout = io.BytesIO()
     stderr = io.BytesIO()
@@ -113,6 +113,9 @@ class RecordingDrainer:
 
     def join(self, *, timeout: float) -> None:
         self.join_timeouts.append(timeout)
+
+    def is_alive(self) -> bool:
+        return False
 def _script(tmp_path: Path, name: str, body: str) -> Path:
     path = tmp_path / name
     path.write_text(body.strip() + "\n", encoding="utf-8")

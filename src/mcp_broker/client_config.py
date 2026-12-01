@@ -15,6 +15,9 @@ from mcp_broker.codex_app_policy import CodexAppConnectorPolicy, ConnectorSelect
 _RuntimeT = TypeVar("_RuntimeT")
 
 
+# A day. Codex cannot load a config whose number overflows its parser.
+MAX_TOOL_TIMEOUT_SEC = 86_400
+
 CLIENT_KEYS = frozenset(
     {
         "format",
@@ -26,6 +29,7 @@ CLIENT_KEYS = frozenset(
         "codex_apps_policy",
         "mcp_allowed_servers",
         "tool_output_token_limits",
+        "tool_timeout_sec",
     }
 )
 CODEX_APPS_POLICY_KEYS = frozenset(
@@ -54,6 +58,8 @@ class ClientRenderConfig:
     # Codex cuts the middle out of a tool result past its truncation budget;
     # each (tool, tokens) pair raises that budget for one broker tool.
     tool_output_token_limits: tuple[tuple[str, int], ...] = ()
+    # Seconds Codex waits on a call to the broker entry; unset leaves Codex's own.
+    tool_timeout_sec: int | None = None
 
     @classmethod
     def from_mapping(
@@ -97,6 +103,11 @@ class ClientRenderConfig:
                 data.get("tool_output_token_limits"),
                 config_format=config_format,
             ),
+            tool_timeout_sec=_parse_tool_timeout_sec(
+                f"clients.{name}.tool_timeout_sec",
+                data.get("tool_timeout_sec"),
+                config_format=config_format,
+            ),
         )
 
 
@@ -115,6 +126,18 @@ def _parse_tool_output_token_limits(path: str, value: Any, *, config_format: str
             raise ValueError(f"{path}.{tool_name} must be a positive integer")
         limits.append((tool_name, tokens))
     return tuple(sorted(limits))
+
+
+def _parse_tool_timeout_sec(path: str, value: Any, *, config_format: str) -> int | None:
+    if value is None:
+        return None
+    if config_format != "codex-toml":
+        raise ValueError(f"{path} applies only to a codex-toml client")
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{path} must be a positive integer")
+    if value > MAX_TOOL_TIMEOUT_SEC:
+        raise ValueError(f"{path} must be at most {MAX_TOOL_TIMEOUT_SEC}")
+    return value
 
 
 def _require_client_keys(name: str, data: dict[str, Any]) -> None:

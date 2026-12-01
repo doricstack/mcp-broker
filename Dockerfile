@@ -31,6 +31,11 @@ COPY src /app/src
 COPY config/broker.example.yaml /app/config/broker.example.yaml
 COPY docker/docker-entrypoint.sh /usr/local/bin/mcp-broker-docker
 
+# The broker lists process groups with ps, which the slim image leaves out.
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends procps \
+    && rm -rf /var/lib/apt/lists/*
+
 RUN PIP_ROOT_USER_ACTION=ignore python -m pip install --no-cache-dir --upgrade pip \
     && PIP_ROOT_USER_ACTION=ignore python -m pip install --no-cache-dir /app \
     && chmod +x /usr/local/bin/mcp-broker-docker \
