@@ -475,6 +475,15 @@ def test_assignment_rules_reject_whitespace_only_ids() -> None:
     assert str(exc_info.value) == "assignment_id is required"
 
 
+@pytest.mark.parametrize("rule", [{"assignment_id": None, "target": {}}, {"target": {}}])
+def test_assignment_rules_reject_a_null_or_missing_id(rule: dict[str, Any]) -> None:
+    from mcp_broker.governance_assignment import GovernanceAssignmentError, _assignment_rules
+
+    with pytest.raises(GovernanceAssignmentError) as exc_info:
+        _assignment_rules({"assignments": [rule]})
+    assert str(exc_info.value) == "assignment_id is required"
+
+
 def test_assignment_published_target_validation_checks_every_assignment() -> None:
     from mcp_broker.governance_assignment import GovernanceAssignmentError, _validate_published_targets
 

@@ -414,8 +414,8 @@ def test_top_level_cli_stdio_reports_socket_readiness_failure(
 
 def test_top_level_cli_stdio_reports_client_error(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from mcp_broker import cli
     from mcp_broker.client import ClientShimError

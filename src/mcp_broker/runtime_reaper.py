@@ -10,7 +10,7 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterator, Sequence
 
 from mcp_broker.process_marker import carries_marker
 from mcp_broker.process_table import process_exists as _process_exists
@@ -76,6 +76,8 @@ class ReapReport:
     stale_sockets: tuple[str, ...] = ()
     # Groups left running, and their records kept, for want of proof.
     unproven_orphans: tuple[str, ...] = ()
+    # Record files left where they are because they cannot be read.
+    unreadable_records: tuple[str, ...] = ()
 
 
 class RuntimeReaper:
@@ -94,12 +96,12 @@ class RuntimeReaper:
         killed_orphans: list[str] = []
         stale_sockets: list[str] = []
         unproven_orphans: list[str] = []
+        unreadable: list[str] = []
         boot = boot_identity()
 
-        for metadata_path in sorted(self.paths.upstream_pid_dir.glob("*.json")):
-            metadata = self._read_metadata(metadata_path)
-            if metadata.get("owner") != OWNER:
-                continue
+        for metadata_path, metadata in self._owned_records(
+            self.paths.upstream_pid_dir, unreadable
+        ):
             name = str(metadata["name"])
             pid = int(metadata["pid"])
             broker_pid = int(metadata.get("broker_pid", pid))
@@ -143,10 +145,9 @@ class RuntimeReaper:
                 metadata_path.unlink(missing_ok=True)
                 stale_pidfiles.append(name)
 
-        for metadata_path in sorted(self.paths.socket_owner_dir.glob("*.json")):
-            metadata = self._read_metadata(metadata_path)
-            if metadata.get("owner") != OWNER:
-                continue
+        for metadata_path, metadata in self._owned_records(
+            self.paths.socket_owner_dir, unreadable
+        ):
             socket_name = str(metadata["socket_name"])
             pid = int(metadata["pid"])
             recorded_boot = _recorded_identity(metadata, "boot_id")
@@ -164,7 +165,23 @@ class RuntimeReaper:
             killed_orphans=tuple(killed_orphans),
             stale_sockets=tuple(stale_sockets),
             unproven_orphans=tuple(unproven_orphans),
+            unreadable_records=tuple(unreadable),
         )
+
+    def _owned_records(
+        self, directory: Path, unreadable: list[str]
+    ) -> Iterator[tuple[Path, dict[str, Any]]]:
+        """The broker's records there. One that cannot be read is named, not fatal."""
+        for metadata_path in sorted(directory.glob("*.json")):
+            try:
+                metadata = self._read_metadata(metadata_path)
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError):
+                unreadable.append(metadata_path.name)
+                continue
+            if metadata.get("owner") == OWNER:
+                yield metadata_path, metadata
 
 
 def _set_aside(metadata_path: Path, pid: int) -> None:
@@ -242,6 +259,8 @@ def format_report(report: ReapReport) -> list[str]:
             "left running, not proven to be the upstream's, record kept: "
             f"{', '.join(report.unproven_orphans)}"
         )
+    if report.unreadable_records:
+        lines.append(f"left in place, cannot be read: {', '.join(report.unreadable_records)}")
     if not lines:
         lines.append("runtime reaper found no stale broker-owned resources")
     return lines

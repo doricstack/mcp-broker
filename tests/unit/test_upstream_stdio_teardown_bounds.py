@@ -13,7 +13,9 @@ from tests.support.upstream_processes import child_that_leads_no_group
 
 from mcp_broker.config import UpstreamConfig
 from mcp_broker.process_table import wait_for_exit
+from mcp_broker.runtime_reaper import RuntimePaths
 from mcp_broker.upstream_stdio import StdioUpstreamProcess, UpstreamEventLogger
+from mcp_broker.upstream_stdio import StdioUpstreamError
 
 
 pytestmark = [pytest.mark.unit, pytest.mark.error_simulation]
@@ -151,3 +153,88 @@ def test_discarding_a_leader_that_is_still_running_gives_up_after_the_kill_wait(
         with pytest.raises(subprocess.TimeoutExpired):
             client._discard_exited_process()
         client._process = None
+
+
+_STAYS = "import time; time.sleep(30)"
+
+
+def _recorded_client(
+    tmp_path: Path, event_logger: UpstreamEventLogger | None = None
+) -> StdioUpstreamProcess:
+    return StdioUpstreamProcess(
+        UpstreamConfig(name="fake", command=sys.executable, args=["-c", _STAYS]),
+        runtime_state_dir=tmp_path / "state",
+        runtime_paths=RuntimePaths.from_root(tmp_path / "runtime"),
+        event_logger=event_logger,
+    )
+
+
+def _records(tmp_path: Path) -> list[Path]:
+    return list(RuntimePaths.from_root(tmp_path / "runtime").upstream_pid_dir.glob("*.json"))
+
+
+def test_a_retired_client_refuses_every_later_start(tmp_path: Path) -> None:
+    client = _client(tmp_path, "-c", _STAYS)
+
+    assert client.retire_if_idle(None, now=time.monotonic()) is True
+
+    try:
+        with pytest.raises(StdioUpstreamError, match="shut down"):
+            client.ensure_running()
+        assert client.pid is None
+    finally:
+        client.stop()
+
+
+@pytest.mark.parametrize(("now", "retired"), [(129.9, False), (130.0, True)])
+def test_a_client_is_retired_once_its_idle_limit_is_reached(
+    tmp_path: Path, now: float, retired: bool
+) -> None:
+    client = _client(tmp_path)
+    client.record_activity(monotonic_seconds=100.0)
+
+    assert client.retire_if_idle(30.0, now=now) is retired
+
+
+def test_a_stop_that_fails_before_the_group_answers_keeps_the_record(tmp_path: Path) -> None:
+    def refuse_the_kill_event(event: str, _name: str, _fields: dict[str, object]) -> None:
+        if event == "upstream.kill":
+            raise OSError("event log is full")
+
+    client = _recorded_client(tmp_path, refuse_the_kill_event)
+    client._start()
+    process = client._process
+    assert process is not None
+    assert len(_records(tmp_path)) == 1
+
+    with pytest.raises(OSError, match="event log is full"):
+        client.stop()
+
+    # The next reaper needs the record; everything else is released.
+    assert len(_records(tmp_path)) == 1
+    assert client.pid is None
+    assert process.returncode is not None
+    assert process.stdin is not None and process.stdin.closed
+
+
+def test_a_stop_that_ends_the_group_removes_the_record(tmp_path: Path) -> None:
+    client = _recorded_client(tmp_path)
+    client._start()
+
+    assert client.stop() == ()
+
+    assert _records(tmp_path) == []
+
+
+def test_discarding_an_exited_leader_removes_its_record(tmp_path: Path) -> None:
+    client = _recorded_client(tmp_path)
+    client._start()
+    process = client._process
+    assert process is not None
+    process.kill()
+    assert wait_for_exit(process, 10)
+
+    client._discard_exited_process()
+
+    assert client.pid is None
+    assert _records(tmp_path) == []

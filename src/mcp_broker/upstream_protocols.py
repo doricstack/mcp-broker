@@ -19,7 +19,9 @@ class StdioUpstreamClientProtocol(Protocol):
     """What the daemon does with a stdio upstream client held in the registry."""
 
     upstream: UpstreamConfig
-    status: str
+
+    @property
+    def status(self) -> str: ...
 
     def call_tool(
         self, tool_name: str, arguments: dict[str, Any], *, timeout_seconds: int
@@ -29,7 +31,13 @@ class StdioUpstreamClientProtocol(Protocol):
 
     def stop(self) -> tuple[int, ...]: ...
 
+    def close(self) -> tuple[int, ...]: ...
+
     def idle_seconds(self, *, now: float | None = None) -> float: ...
+
+    def record_activity(self, *, monotonic_seconds: float | None = None) -> None: ...
+
+    def retire_if_idle(self, idle_limit_seconds: float | None, *, now: float) -> bool: ...
 
     def health_snapshot(self) -> dict[str, object]: ...
 

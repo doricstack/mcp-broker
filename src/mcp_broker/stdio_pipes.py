@@ -42,8 +42,14 @@ def send_bytes(
 
 def close_streams(*streams: IO[bytes] | None) -> None:
     for stream in streams:
-        if stream is not None:
+        if stream is None:
+            continue
+        try:
             stream.close()
+        except BrokenPipeError:
+            # A reader that has gone cannot take buffered bytes. close() reports
+            # that after it has closed the descriptor.
+            continue
 
 
 def start_stderr_drainer(stream: IO[bytes], path: Path) -> threading.Thread:

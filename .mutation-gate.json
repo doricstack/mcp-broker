@@ -12,7 +12,8 @@
       "src/mcp_broker/**/*.py"
     ],
     "exclude": [
-      "src/mcp_broker/config_keys.py"
+      "src/mcp_broker/config_keys.py",
+      "src/mcp_broker/upstream_protocols.py"
     ]
   }
 }

@@ -41,6 +41,9 @@ class CreatedClient:
             "last_error": None,
         }
 
+    def close(self) -> list[int]:
+        return self.stop()
+
     def stop(self) -> list[int]:
         return []
 class RecoverableExitedClient:
@@ -99,6 +102,9 @@ class HealthHttpClient:
             "last_error": None,
         }
 class ListingClient:
+    def record_activity(self, *, monotonic_seconds: float | None = None) -> None:
+        """A lookup touches the client it returns."""
+
     def __init__(self, tools: list[dict[str, object]]) -> None:
         self.tools = tools
 
@@ -106,6 +112,9 @@ class ListingClient:
         assert timeout_seconds == DEFAULT_CALL_TIMEOUT_SECONDS
         return self.tools
 class ListErrorClient:
+    def record_activity(self, *, monotonic_seconds: float | None = None) -> None:
+        """A lookup touches the client it returns."""
+
     def __init__(self, exception: Exception) -> None:
         self.exception = exception
 

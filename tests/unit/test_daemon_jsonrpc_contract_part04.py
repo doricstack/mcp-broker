@@ -22,6 +22,9 @@ class CreatedClient:
         self.call_calls: list[tuple[str, dict[str, object], int]] = []
         self.stop_result = [] if stop_result is None else stop_result
 
+    def record_activity(self, *, monotonic_seconds: float | None = None) -> None:
+        return None
+
     def call_tool(
         self,
         tool_name: str,
@@ -41,6 +44,9 @@ class CreatedClient:
             "restarts": 0,
             "last_error": None,
         }
+
+    def close(self) -> list[int]:
+        return self.stop()
 
     def stop(self) -> list[int]:
         return self.stop_result

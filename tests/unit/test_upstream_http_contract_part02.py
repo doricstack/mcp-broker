@@ -42,8 +42,7 @@ class FakeMcpHttpServer:
 
     @property
     def url(self) -> str:
-        host, port = self._server.server_address
-        return f"http://{host}:{port}/mcp"
+        return f"http://127.0.0.1:{self._server.server_port}/mcp"
 
     def __enter__(self) -> "FakeMcpHttpServer":
         self._thread.start()
@@ -120,7 +119,7 @@ class FakeMcpHttpServer:
                 self.send_header("Connection", "close")
                 self.end_headers()
 
-            def log_message(self, *_args: object) -> None:
+            def log_message(self, format: str, *args: Any) -> None:
                 return
 
             def _send_json(
@@ -197,6 +196,8 @@ def test_http_upstream_http_post_forwards_timeout_to_attempt() -> None:
 
     class FineResponse:
         status = 200
+        unread = b"{}"
+        length = 0
         headers: dict[str, str] = {}
 
         def __enter__(self) -> "FineResponse":
@@ -205,8 +206,9 @@ def test_http_upstream_http_post_forwards_timeout_to_attempt() -> None:
         def __exit__(self, *_exc_info: object) -> None:
             return None
 
-        def read(self) -> bytes:
-            return b"{}"
+        def read1(self, size: int) -> bytes:
+            piece, self.unread = self.unread[:size], self.unread[size:]
+            return piece
 
     def open_request(request: urllib.request.Request, *, timeout: int) -> FineResponse:
         calls.append(timeout)
@@ -233,6 +235,8 @@ def test_http_post_once_builds_exact_request_and_response() -> None:
 
     class FakeResponse:
         status = 200
+        unread = b'{"jsonrpc":"2.0","id":0,"result":{"ok":true}}'
+        length = 0
 
         def __init__(self) -> None:
             self.headers = headers
@@ -243,8 +247,9 @@ def test_http_post_once_builds_exact_request_and_response() -> None:
         def __exit__(self, *_exc_info: object) -> None:
             return None
 
-        def read(self) -> bytes:
-            return b'{"jsonrpc":"2.0","id":0,"result":{"ok":true}}'
+        def read1(self, size: int) -> bytes:
+            piece, self.unread = self.unread[:size], self.unread[size:]
+            return piece
 
     def fake_urlopen(request: urllib.request.Request, *, timeout: int) -> FakeResponse:
         captured["url"] = request.full_url
@@ -286,7 +291,9 @@ def test_http_post_once_builds_exact_request_and_response() -> None:
     assert response.status == 200
     assert response.content_type == "application/json"
     assert response.body == b'{"jsonrpc":"2.0","id":0,"result":{"ok":true}}'
-    assert client._session_id == "remote-session"
+    assert response.session_id == "remote-session"
+    # A single post reports the id; only the handshake stores one.
+    assert client._session_id is None
 
 def test_http_post_once_defaults_missing_content_type_to_empty_string() -> None:
     from mcp_broker.config import UpstreamConfig
@@ -296,6 +303,8 @@ def test_http_post_once_defaults_missing_content_type_to_empty_string() -> None:
 
     class FakeResponse:
         status = 200
+        unread = b"{}"
+        length = 0
 
         def __init__(self) -> None:
             self.headers = headers
@@ -306,8 +315,9 @@ def test_http_post_once_defaults_missing_content_type_to_empty_string() -> None:
         def __exit__(self, *_exc_info: object) -> None:
             return None
 
-        def read(self) -> bytes:
-            return b"{}"
+        def read1(self, size: int) -> bytes:
+            piece, self.unread = self.unread[:size], self.unread[size:]
+            return piece
 
     client = HttpUpstreamClient(
         UpstreamConfig(name="remote", command="https://example.invalid/mcp", transport="http"),
@@ -339,7 +349,7 @@ def test_http_post_once_closes_http_error_and_reports_status() -> None:
             "https://example.invalid/mcp",
             503,
             "unavailable",
-            {},
+            Message(),
             None,
         )
 
@@ -529,9 +539,7 @@ def test_http_upstream_headers_are_exact_and_include_optional_auth_and_session()
         "Authorization": "Bearer access-token",
     }
 
-    client._session_id = "session-1"
-
-    assert client._headers() == {
+    assert client._headers("session-1") == {
         "Accept": "application/json, text/event-stream",
         "Content-Type": "application/json",
         MCP_PROTOCOL_VERSION_HEADER: SUPPORTED_PROTOCOL_VERSIONS[0],

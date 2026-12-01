@@ -4,6 +4,7 @@ from datetime import datetime as RealDateTime
 from datetime import timezone
 from pathlib import Path
 import json
+import re
 from typing import Any
 
 import pytest
@@ -298,6 +299,26 @@ def test_result_content_text_joins_multiple_text_parts_with_newlines() -> None:
         )
         == "first\nsecond"
     )
+
+
+def test_stdio_record_name_is_the_upstream_name_for_a_shared_client() -> None:
+    assert daemon_helpers.stdio_record_name("alpha") == "alpha"
+
+
+@pytest.mark.parametrize("session_id", ["first", "../../escape", "a/b", "x" * 4000, "\udcff"])
+def test_stdio_record_name_never_turns_a_session_id_into_a_path(session_id: str) -> None:
+    name = daemon_helpers.stdio_record_name(("alpha", session_id))
+
+    assert re.fullmatch(r"alpha\.session\.[0-9a-f]{16}", name)
+    assert daemon_helpers.stdio_record_name(("alpha", session_id)) == name
+
+
+def test_stdio_record_name_differs_by_session_and_by_upstream() -> None:
+    first = daemon_helpers.stdio_record_name(("alpha", "first"))
+
+    assert first == "alpha.session.a7937b64b8caa58f"
+    assert daemon_helpers.stdio_record_name(("alpha", "second")) != first
+    assert daemon_helpers.stdio_record_name(("beta", "first")) != first
 
 
 def test_redact_log_field_normalizes_hyphenated_sensitive_keys() -> None:

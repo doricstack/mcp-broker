@@ -40,6 +40,9 @@ class CreatedClient:
             "last_error": None,
         }
 
+    def close(self) -> list[int]:
+        return self.stop()
+
     def stop(self) -> list[int]:
         return []
 class RecoverableExitedClient:
@@ -112,6 +115,9 @@ class ListErrorClient:
         assert timeout_seconds == DEFAULT_CALL_TIMEOUT_SECONDS
         raise self.exception
 class CatalogClient:
+    def record_activity(self, *, monotonic_seconds: float | None = None) -> None:
+        """A lookup touches the client it returns."""
+
     def __init__(self, tools: list[dict[str, object]], response: dict[str, object]) -> None:
         self.tools = tools
         self.response = response
@@ -132,6 +138,9 @@ class CatalogClient:
         self.call_calls.append((tool_name, arguments, timeout_seconds))
         return self.response
 class SequenceClient:
+    def record_activity(self, *, monotonic_seconds: float | None = None) -> None:
+        """A lookup touches the client it returns."""
+
     def __init__(self, responses: list[dict[str, object] | Exception]) -> None:
         self.responses = responses
         self.call_calls: list[tuple[str, dict[str, object], int]] = []

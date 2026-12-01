@@ -21,6 +21,7 @@ deps-floor: $(VENV_DIR)/.deps.stamp ## Downgrade runtime deps to the floors pypr
 
 $(VENV_DIR)/.deps.stamp: $(VENV_DIR)/bin/python $(REQUIREMENTS) pyproject.toml $(CONFIG_TEMPLATE_PATH)
 	$(call log_step,"Installing dependencies")
+	@$(PYTHON_BIN) "$(ROOT)/scripts/check_venv_owner.py" --venv "$(VENV_DIR)" --root "$(ROOT)"
 	@if [[ "$(PIP_UPGRADE)" == "1" ]]; then $(PIP) install --upgrade pip; fi
 	@$(PIP) install -r $(REQUIREMENTS)
 	@find "$(VENV_DIR)"/lib/python*/site-packages -maxdepth 1 \( -name "mcp_broker-*.dist-info" -o -name "__editable__.mcp_broker-*.pth" \) -exec rm -rf {} +

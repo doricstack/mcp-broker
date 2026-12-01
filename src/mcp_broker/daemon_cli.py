@@ -5,9 +5,11 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import signal
 import socket
 import sys
-from typing import Sequence
+from types import FrameType
+from typing import Callable, Sequence
 
 from mcp_broker.config import BrokerConfig
 from mcp_broker.daemon import BrokerDaemon
@@ -28,16 +30,39 @@ def main(
     runtime_root = Path(args.runtime_root)
     socket_path = Path(args.socket_path)
     if args.command == "serve":
-        daemon_cls(
+        daemon = daemon_cls(
             runtime_root=runtime_root,
             socket_path=socket_path,
             broker_config=_broker_config_for_serve(args.config),
-        ).serve_forever()
+        )
+        previous = signal.signal(signal.SIGTERM, _sigterm_handler(daemon))
+        try:
+            daemon.serve_forever()
+        finally:
+            signal.signal(signal.SIGTERM, previous)
         return 0
     active_request = request_fn if callable(request_fn) else _client_request
     response = active_request(socket_path, _broker_method_for_command(args.command))
     sys.stdout.write(json.dumps(response, sort_keys=True) + "\n")
     return 0
+
+
+def _sigterm_handler(daemon: BrokerDaemon) -> Callable[[int, FrameType | None], None]:
+    def exit_through_cleanup(signum: int, _frame: FrameType | None) -> None:
+        """Leave through the daemon's own cleanup, which stops every upstream."""
+        # Raising once a stop is under way would cut that cleanup short.
+        if daemon.stopping:
+            return
+        # A second signal must not interrupt it either. A handler that does
+        # nothing, unlike SIG_IGN, is not inherited by a child process.
+        signal.signal(signum, _ignore_signal)
+        raise SystemExit(0)
+
+    return exit_through_cleanup
+
+
+def _ignore_signal(_signum: int, _frame: FrameType | None) -> None:
+    """Take a signal and do nothing; the cleanup already under way finishes."""
 
 
 def _broker_config_for_serve(config_path: str | Path | None) -> BrokerConfig | None:

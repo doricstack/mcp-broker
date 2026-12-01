@@ -449,8 +449,8 @@ def test_client_main_preserves_profile_and_session_id_in_tool_request(
 
 def test_client_main_reports_missing_socket(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from mcp_broker.client import main
 

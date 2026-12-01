@@ -50,6 +50,14 @@
       "runTests": ["tests/e2e/test_make_entrypoints.py", "tests/journey/test_distribution_contract_part*.py"]
     },
     {
+      "changed": "scripts/check_venv_owner.py",
+      "runTests": ["tests/unit/test_venv_owner.py"]
+    },
+    {
+      "changed": "mk/bootstrap.mk",
+      "runTests": ["tests/unit/test_venv_owner.py"]
+    },
+    {
       "changed": "mk/**",
       "runTests": ["tests/e2e/test_make_entrypoints.py", "tests/journey/test_distribution_contract_part*.py", "tests/journey/test_npm_distribution_contract.py", "tests/journey/test_project_scaffold_contract.py", "tests/unit/test_mutation_gate_contract.py"]
     },

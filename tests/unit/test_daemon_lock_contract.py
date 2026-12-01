@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
@@ -92,22 +94,52 @@ def test_acquire_lock_takes_a_file_that_names_this_live_process(tmp_path: Path) 
         daemon._release_lock()
 
 
-def test_lock_holder_pid_reads_utf8_independently_of_default_encoding(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_lock_holder_pid_reads_utf8_independently_of_default_encoding(tmp_path: Path) -> None:
     lock_path = tmp_path / "broker.lock"
     lock_path.write_bytes('{"owner": "caf\u00e9", "pid": "4321"}'.encode("utf-8"))
-    original_open = Path.open
+    source_root = Path(__file__).resolve().parents[2] / "src"
+    program = (
+        "import locale, sys\n"
+        "from pathlib import Path\n"
+        "from mcp_broker.daemon import _lock_holder_pid\n"
+        "print(locale.getpreferredencoding(False))\n"
+        "print(_lock_holder_pid(Path(sys.argv[1])))\n"
+    )
+    # A real interpreter in a C locale, where the default text encoding is ASCII.
+    # It inherits this process's environment so the child resolves the same
+    # interpreter setup. The mutation tool records which tests reach a function
+    # only inside the pytest process, so this child call is not what kills the
+    # _lock_holder_pid mutants: the in-process tests below do. This test pins
+    # the encoding behavior the in-process tests cannot reach.
+    environment = {
+        **os.environ,
+        "LC_ALL": "C",
+        "LANG": "C",
+        "PYTHONUTF8": "0",
+        "PYTHONCOERCECLOCALE": "0",
+        "PYTHONPATH": str(source_root),
+    }
 
-    def open_with_ascii_default(path, mode="r", buffering=-1, encoding=None, errors=None, newline=None):
-        # Simulate a non-UTF-8 locale at the file boundary, preserving real decoding.
-        if path == lock_path and encoding in (None, "locale"):
-            encoding = "ascii"
-        return original_open(path, mode, buffering, encoding, errors, newline)
+    completed = subprocess.run(
+        [sys.executable, "-B", "-c", program, str(lock_path)],
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
 
-    monkeypatch.setattr(Path, "open", open_with_ascii_default)
+    assert completed.returncode == 0, completed.stderr
+    encoding, pid = completed.stdout.split()
+    assert encoding.lower() in {"ascii", "ansi_x3.4-1968", "us-ascii"}
+    assert pid == "4321"
 
-    assert _lock_holder_pid(lock_path) == 4321
+
+def test_lock_holder_pid_reports_unknown_for_bytes_that_are_not_utf8(tmp_path: Path) -> None:
+    lock_path = tmp_path / "broker.lock"
+    lock_path.write_bytes(b'{"owner": "caf\xe9", "pid": 4321}')
+
+    assert _lock_holder_pid(lock_path) == "unknown"
 
 
 def test_lock_holder_pid_reports_the_recorded_pid(tmp_path: Path) -> None:

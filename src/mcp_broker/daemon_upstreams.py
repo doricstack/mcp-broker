@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+from functools import partial
 import threading
 import uuid
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 from mcp_broker.broker import BrokerToolError
-from mcp_broker.daemon_helpers import result_matches_auth_repair, stdio_client_key
+from mcp_broker.daemon_helpers import (
+    result_matches_auth_repair,
+    stdio_client_key,
+    stdio_record_name,
+)
 from mcp_broker.upstream_http import (
     HttpUpstreamError,
     HttpUpstreamTimeout,
@@ -16,6 +21,7 @@ from mcp_broker.upstream_stdio import (
     StdioUpstreamError,
     StdioUpstreamTimeout,
 )
+from mcp_broker.upstream_stdio_lifecycle import StdioUpstreamClosed
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -40,9 +46,11 @@ class BrokerDaemonUpstreamMixin:
         _active_per_call_upstreams: dict[
             str, tuple[str, StdioUpstreamClientProtocol]
         ]
+        _retiring_upstreams: dict[str | tuple[str, str], threading.Event]
         _upstreams_shutdown: bool
         _stdio_upstreams_lock: threading.Lock
         _http_upstreams: dict[str, HttpUpstreamClientProtocol]
+        _http_upstreams_lock: threading.Lock
         _paths: RuntimePaths
 
         def _create_stdio_upstream_process(
@@ -136,17 +144,19 @@ class BrokerDaemonUpstreamMixin:
         upstream = self.broker_config.upstreams[upstream_name]
         per_call = upstream.mode == "per_call"
         if not per_call:
-            client = self._stdio_client(
+            lookup = partial(
+                self._stdio_client,
                 upstream_name,
                 session_id=session_id,
                 session_context=session_context,
             )
             return self._call_stdio_client_or_repair(
-                client,
+                lookup(),
                 upstream_name,
                 tool_name,
                 arguments,
                 timeout_seconds,
+                reopen=lookup,
             )
         call_id, client = self._per_call_stdio_client(
             upstream_name,
@@ -183,10 +193,19 @@ class BrokerDaemonUpstreamMixin:
         tool_name: str,
         arguments: dict[str, object],
         timeout_seconds: int,
+        *,
+        reopen: "Callable[[], StdioUpstreamClientProtocol] | None" = None,
     ) -> dict[str, object]:
         assert self.broker_config is not None
         upstream = self.broker_config.upstreams[upstream_name]
-        result = client.call_tool(tool_name, arguments, timeout_seconds=timeout_seconds)
+        try:
+            result = client.call_tool(tool_name, arguments, timeout_seconds=timeout_seconds)
+        except StdioUpstreamClosed:
+            if reopen is None:
+                raise
+            # Closed between the lookup and this request, so nothing was sent.
+            client = reopen()
+            result = client.call_tool(tool_name, arguments, timeout_seconds=timeout_seconds)
         if not result_matches_auth_repair(upstream, result):
             return result
         repair = upstream.auth_repair
@@ -225,12 +244,15 @@ class BrokerDaemonUpstreamMixin:
         assert self.broker_config is not None
         upstream = self.broker_config.upstreams[upstream_name]
         if upstream.mode != "per_call":
-            client = self._stdio_client(
-                upstream_name,
-                session_id=session_id,
-                session_context=session_context,
+            return self._list_held_stdio_client(
+                partial(
+                    self._stdio_client,
+                    upstream_name,
+                    session_id=session_id,
+                    session_context=session_context,
+                ),
+                timeout_seconds=timeout_seconds,
             )
-            return client.list_tools(timeout_seconds=timeout_seconds)
         call_id, client = self._per_call_stdio_client(
             upstream_name,
             session_context=session_context,
@@ -252,6 +274,18 @@ class BrokerDaemonUpstreamMixin:
             preserve_active_error=False,
         )
         return result
+
+    def _list_held_stdio_client(
+        self,
+        lookup: "Callable[[], StdioUpstreamClientProtocol]",
+        *,
+        timeout_seconds: int,
+    ) -> list[dict[str, object]]:
+        try:
+            return lookup().list_tools(timeout_seconds=timeout_seconds)
+        except StdioUpstreamClosed:
+            # Closed between the lookup and this request, so nothing was sent.
+            return lookup().list_tools(timeout_seconds=timeout_seconds)
 
     def _per_call_stdio_client(
         self,
@@ -338,20 +372,28 @@ class BrokerDaemonUpstreamMixin:
         # threads double-creating the same key, and prevents the idle janitor from
         # evicting a key mid-creation. Construction does not spawn the subprocess
         # (that happens lazily on first call), so the lock is held only briefly.
-        with self._stdio_upstreams_lock:
-            if self._upstreams_shutdown:
-                raise StdioUpstreamError("broker upstreams are shutting down")
-            client = self._stdio_upstreams.get(client_key)
-            if client is None:
-                client = self._create_stdio_upstream_process(
-                    upstream,
-                    runtime_state_dir=self.broker_config.runtime.state_dir,
-                    session_context=session_context,
-                    event_logger=self._write_upstream_event,
-                    runtime_paths=self._paths,
-                )
-                self._stdio_upstreams[client_key] = client
-            return client
+        while True:
+            with self._stdio_upstreams_lock:
+                if self._upstreams_shutdown:
+                    raise StdioUpstreamError("broker upstreams are shutting down")
+                retiring = self._retiring_upstreams.get(client_key)
+                if retiring is None:
+                    client = self._stdio_upstreams.get(client_key)
+                    if client is None:
+                        client = self._create_stdio_upstream_process(
+                            upstream,
+                            runtime_state_dir=self.broker_config.runtime.state_dir,
+                            session_context=session_context,
+                            event_logger=self._write_upstream_event,
+                            runtime_paths=self._paths,
+                            process_metadata_name=stdio_record_name(client_key),
+                        )
+                        self._stdio_upstreams[client_key] = client
+                    # Under the lock the janitor retires under: this one is not idle.
+                    client.record_activity()
+                    return client
+            # The old client owns the process record until its close is over.
+            retiring.wait()
 
     def _call_http_upstream(
         self,
@@ -400,10 +442,17 @@ class BrokerDaemonUpstreamMixin:
     def _http_client(self, upstream_name: str) -> "HttpUpstreamClientProtocol":
         assert self.broker_config is not None
         upstream = self.broker_config.upstreams[upstream_name]
-        client = self._http_upstreams.get(upstream_name)
-        if client is None:
-            client = self._create_http_upstream_client(upstream)
-            self._http_upstreams[upstream_name] = client
+        # One client per upstream: callers arriving together must share its
+        # session rather than each opening one.
+        with self._http_upstreams_lock:
+            # Shutdown sets the flag before it empties the registry, so a call
+            # still in flight cannot put a client back.
+            if self._upstreams_shutdown:
+                raise HttpUpstreamError("broker upstreams are shutting down")
+            client = self._http_upstreams.get(upstream_name)
+            if client is None:
+                client = self._create_http_upstream_client(upstream)
+                self._http_upstreams[upstream_name] = client
         return client
 
     def _call_upstream_for_session(

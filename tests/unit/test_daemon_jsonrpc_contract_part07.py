@@ -130,6 +130,9 @@ def test_daemon_accepts_profile_safe_close_session_alias(tmp_path: Path) -> None
     assert daemon._stdio_upstreams == {}
 
 class RaisingClient:
+    def record_activity(self, *, monotonic_seconds: float | None = None) -> None:
+        """A lookup touches the client it returns."""
+
     def __init__(self, exception: Exception) -> None:
         self.exception = exception
 
@@ -165,6 +168,9 @@ class CreatedClient:
             "restarts": 0,
             "last_error": None,
         }
+
+    def close(self) -> list[int]:
+        return self.stop()
 
     def stop(self) -> list[int]:
         return []
@@ -238,6 +244,9 @@ class ListErrorClient:
         assert timeout_seconds == DEFAULT_CALL_TIMEOUT_SECONDS
         raise self.exception
 class CatalogClient:
+    def record_activity(self, *, monotonic_seconds: float | None = None) -> None:
+        """A lookup touches the client it returns."""
+
     def __init__(self, tools: list[dict[str, object]], response: dict[str, object]) -> None:
         self.tools = tools
         self.response = response

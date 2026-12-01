@@ -87,8 +87,8 @@ def test_stdio_stop_without_ps_kills_collects_and_clears(tmp_path: Path) -> None
     outcome = json.loads(done.stdout)
     assert outcome["returncode"] == -9
     assert outcome["cleared"] is True
-    # With no listing nothing shows the group emptied, so its leader is reported.
-    assert outcome["remaining"] == [outcome["pid"]]
+    # With no listing, the kernel answers that the group is gone.
+    assert outcome["remaining"] == []
 
 
 def test_supervisor_stop_without_ps_kills_collects_and_clears(tmp_path: Path) -> None:
@@ -98,9 +98,7 @@ def test_supervisor_stop_without_ps_kills_collects_and_clears(tmp_path: Path) ->
     outcome = json.loads(done.stdout)
     assert outcome["returncode"] == -9
     assert outcome["cleared"] is True
-    assert outcome["refused"] == (
-        f"process group still has members after stop: {outcome['pid']}: {outcome['pid']}"
-    )
+    assert "refused" not in outcome
 
 
 def test_the_reaper_runs_to_the_end_without_ps(tmp_path: Path) -> None:

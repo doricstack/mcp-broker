@@ -41,6 +41,9 @@ class CreatedClient:
             "last_error": None,
         }
 
+    def close(self) -> list[int]:
+        return self.stop()
+
     def stop(self) -> list[int]:
         return []
 class RecoverableExitedClient:
@@ -210,6 +213,7 @@ def test_daemon_cleanup_is_idempotent(tmp_path: Path, monkeypatch: pytest.Monkey
 
     monkeypatch.setattr(daemon, "_shutdown_upstreams", shutdown_upstreams)
     monkeypatch.setattr(daemon, "_write_status_snapshot", snapshots.append)
+    daemon._acquire_lock()
 
     daemon._cleanup()
     daemon._cleanup()
