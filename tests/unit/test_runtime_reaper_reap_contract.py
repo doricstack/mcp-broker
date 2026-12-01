@@ -406,6 +406,22 @@ def test_a_group_left_unproven_does_not_stop_the_records_after_it(tmp_path: Path
         assert upstream.poll() is None
 
 
+def test_a_record_gone_before_its_read_does_not_stop_the_records_after_it(
+    tmp_path: Path,
+) -> None:
+    paths = _paths(tmp_path)
+    # Listed but not there to read, as when another reaper removes it in between.
+    gone = paths.upstream_pid_dir / "aaa-gone.json"
+    gone.symlink_to(tmp_path / "removed.json")
+    later = _stale_record(paths, "zzz-later")
+
+    report = RuntimeReaper(paths).reap()
+
+    assert report == ReapReport(stale_pidfiles=("zzz-later",))
+    assert not later.exists()
+    assert gone.is_symlink()
+
+
 def test_a_killed_group_does_not_stop_the_records_after_it(tmp_path: Path) -> None:
     paths = _paths(tmp_path)
     with marked_leader(MARK) as upstream:

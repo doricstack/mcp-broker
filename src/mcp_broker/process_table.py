@@ -64,11 +64,13 @@ def group_rows(
 def group_members(process_group_id: int) -> tuple[int, ...]:
     """The pids still in the group.
 
-    When ps fails nothing shows the group stopped, so its leader is reported.
+    When ps fails the kernel is asked whether the group has anyone, and its
+    leader's number stands for them. A stray that left the group cannot be found
+    without a listing.
     """
     rows = group_rows(process_group_id)
     if rows is None:
-        return (process_group_id,)
+        return (process_group_id,) if _group_exists(process_group_id) else ()
     return tuple(int(fields[0]) for fields in rows)
 
 
@@ -182,6 +184,17 @@ def process_exists(pid: int) -> bool:
     """Whether any process, exited but uncollected included, holds this number."""
     try:
         os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _group_exists(process_group_id: int) -> bool:
+    """Whether the kernel knows any member of the group, one of another user included."""
+    try:
+        os.killpg(process_group_id, 0)
     except ProcessLookupError:
         return False
     except PermissionError:

@@ -72,6 +72,12 @@ the upstream does not write over it. Each reap reports it until the group is gon
 macOS does not let any process read the environment of an Apple platform binary,
 such as `/bin/sh` or `/usr/bin/git`, so a group holding one is always left.
 
+A stop removes the upstream's record only once its group is shown to be empty.
+When a member is still listed, or the processes cannot be listed, the record
+stays. The next start of that upstream moves it to
+`run/upstreams/<name>.orphan.<nanoseconds>.json` before it writes its own, and
+the reaper reads that file like any other record.
+
 Broker daemon structured logs are newline-delimited JSON at
 `logs/broker.jsonl`. Each record includes `ts`, `level`, `event`, and `pid`.
 Daemon events cover lifecycle start/stop, handled socket requests, and upstream

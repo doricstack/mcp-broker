@@ -89,7 +89,8 @@ Core differentiators:
 
 - Profile-scoped exposure: each MCP client gets a configured view of upstreams instead of every tool by default.
 - Mutating-tool gates: mutating upstreams stay hidden until a profile allowlist grants access.
-- Lifecycle ownership: shared and per-session upstreams are started, watched, stopped, and reaped by the broker.
+- Lifecycle ownership: shared and per-session upstreams are started, watched, stopped, and reaped by the broker. A daemon start reaps what an earlier daemon left behind, a shutdown (SIGTERM included) stops upstreams together, and an upstream with a request in flight is never stopped as idle.
+- HTTP sessions: an upstream that forgot a session is reopened and the request sent once more. A `tools/call` is retried only on 429 or 503.
 - Client parity checks: rendered profiles can be validated through the same compact broker facade before config is applied.
 
 ## Who this is for
@@ -540,6 +541,10 @@ See [docs/release-checklist.md](docs/release-checklist.md).
 ## Public commands
 
 These targets use this repo plus declared Python and Node prerequisites:
+
+`make deps` refuses to repoint a virtual environment that another checkout
+installed itself into, so a worktree cannot break the venv a running broker
+uses.
 
 For source contributions, install `gitleaks` on PATH and run `make hooks-install`
 in each checkout. The tracked pre-commit hook requires a redacted staged secret

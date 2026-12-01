@@ -20,6 +20,7 @@ because the obvious implementation would excuse too much:
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 
 import pytest
@@ -326,13 +327,17 @@ def test_the_real_registry_parses_and_binds_to_real_files():
     registry = root / "docs" / "mutation-carveouts.md"
     assert "> | `src/mcp_broker/daemon.py` |" in registry.read_text(encoding="utf-8")
     rows = parse_registry(registry)
-    # One active row: the module the engine cannot mutate at all. It excuses no
-    # survivor (it is not an equivalence claim); it only leaves the expected set.
-    assert [row.source_path for row in rows] == ["src/mcp_broker/config_keys.py"]
-    assert rows[0].is_equivalence is False
-    assert load_whole_file_carveouts(registry, repo_root=root) == {
-        Path("src/mcp_broker/config_keys.py")
-    }
+    # Two active rows: the modules the engine cannot mutate at all. Neither
+    # excuses a survivor (neither is an equivalence claim); each only leaves the
+    # expected set, and only while its recorded digest matches the file.
+    modules = ["src/mcp_broker/config_keys.py", "src/mcp_broker/upstream_protocols.py"]
+    assert [row.source_path for row in rows] == modules
+    assert [row.is_equivalence for row in rows] == [False, False]
+    whole_files = {Path(module) for module in modules}
+    assert load_whole_file_carveouts(registry, repo_root=root) == whole_files
+    # The planner reads scope.exclude, so a row it does not name still blocks.
+    contract = json.loads((root / ".mutation-gate.json").read_text(encoding="utf-8"))
+    assert sorted(contract["scope"]["exclude"]) == modules
 
 
 def test_parse_registry_accepts_a_row_without_a_trailing_pipe(tmp_path: Path):

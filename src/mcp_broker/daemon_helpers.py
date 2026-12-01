@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from typing import Mapping, Protocol, Sequence, runtime_checkable
@@ -206,6 +207,14 @@ def stdio_client_key(upstream: UpstreamConfig, *, session_id: str | None) -> str
             )
         return (upstream.name, session_id)
     return upstream.name
+
+
+def stdio_record_name(key: str | tuple[str, str]) -> str:
+    """The file name for a client's process record: one per client, never a path."""
+    if isinstance(key, tuple):
+        digest = hashlib.sha256(key[1].encode(errors="surrogatepass")).hexdigest()[:16]
+        return f"{key[0]}.session.{digest}"
+    return key
 
 
 def stdio_client_name(key: str | tuple[str, str]) -> str:

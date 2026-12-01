@@ -233,13 +233,15 @@ def test_only_an_exact_start_time_match_justifies_a_kill(tmp_path: Path) -> None
     assert runtime_reaper._pid_was_recycled(holder, None)
 
 
-@pytest.mark.parametrize(
+_STOP_CHECKS = pytest.mark.parametrize(
     "code",
     [
+        "import sys\n"
         "from mcp_broker import process_table\n"
-        "print(process_table.group_members(4321))\n",
+        "print(process_table.group_members(int(sys.argv[2])))\n",
+        "import sys\n"
         "from mcp_broker import upstream_stdio\n"
-        "print(upstream_stdio._wait_for_process_group_stop(4321))\n",
+        "print(upstream_stdio._wait_for_process_group_stop(int(sys.argv[2])))\n",
         "import pathlib, sys\n"
         "from mcp_broker.config import UpstreamConfig\n"
         "from mcp_broker.upstream_process import UpstreamProcessSupervisor\n"
@@ -248,24 +250,52 @@ def test_only_an_exact_start_time_match_justifies_a_kill(tmp_path: Path) -> None
         "    runtime_state_dir=pathlib.Path(sys.argv[1]),\n"
         ")\n"
         "try:\n"
-        "    supervisor._verify_process_group_stopped(4321, verify_seconds=0)\n"
+        "    supervisor._verify_process_group_stopped(int(sys.argv[2]), verify_seconds=0)\n"
         "except RuntimeError as exc:\n"
-        "    print((int(str(exc).rsplit(' ', 1)[1]),))\n",
+        "    print((int(str(exc).rsplit(' ', 1)[1]),))\n"
+        "else:\n"
+        "    print(())\n",
     ],
     ids=["listing", "stdio", "supervisor"],
 )
-def test_a_stop_check_with_a_broken_ps_still_reports_the_group(
-    tmp_path: Path,
-    code: str,
-) -> None:
+
+
+def _check_with_a_broken_ps(tmp_path: Path, code: str, group: int) -> str:
     false_binary = shutil.which("false")
     assert false_binary is not None
     # The only `ps` on this PATH is the system's `false`, under that name.
     (tmp_path / "ps").symlink_to(false_binary)
+    return _python_under(code, str(tmp_path / "state"), str(group), PATH=str(tmp_path))
 
-    out = _python_under(code, str(tmp_path / "state"), PATH=str(tmp_path))
 
-    assert out == "(4321,)\n"
+@_STOP_CHECKS
+def test_a_stop_check_with_a_broken_ps_still_reports_a_living_group(
+    tmp_path: Path,
+    code: str,
+) -> None:
+    leader = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    try:
+        out = _check_with_a_broken_ps(tmp_path, code, leader.pid)
+    finally:
+        leader.kill()
+        leader.wait(timeout=10)
+
+    assert out == f"({leader.pid},)\n"
+
+
+@_STOP_CHECKS
+def test_a_stop_check_with_a_broken_ps_reports_nothing_for_a_group_that_is_gone(
+    tmp_path: Path,
+    code: str,
+) -> None:
+    # Hunts: every stop on a host without ps leaving one more orphan record.
+    leader = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    leader.kill()
+    leader.wait(timeout=10)
+
+    out = _check_with_a_broken_ps(tmp_path, code, leader.pid)
+
+    assert out == "()\n"
 
 
 needs_kqueue = pytest.mark.skipif(not hasattr(select, "kqueue"), reason="needs kqueue")
@@ -359,3 +389,28 @@ def test_a_descendant_that_left_the_group_but_not_the_session_is_still_a_member(
         )
     finally:
         _end_session(leader)
+
+
+def test_asking_whether_a_group_exists_does_not_signal_it() -> None:
+    # A hangup ends this child, whatever the test runner was started under.
+    script = (
+        "import signal, time\n"
+        "signal.signal(signal.SIGHUP, signal.SIG_DFL)\n"
+        "print('ready', flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    leader = subprocess.Popen(
+        [sys.executable, "-c", script], start_new_session=True, stdout=subprocess.PIPE
+    )
+    assert leader.stdout is not None
+    try:
+        assert leader.stdout.readline() == b"ready\n"
+
+        assert process_table._group_exists(leader.pid) is True
+
+        with pytest.raises(subprocess.TimeoutExpired):
+            leader.wait(timeout=0.5)
+    finally:
+        leader.kill()
+        leader.wait(timeout=10)
+        leader.stdout.close()

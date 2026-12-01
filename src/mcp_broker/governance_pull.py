@@ -9,7 +9,9 @@ from pathlib import Path
 import re
 import shutil
 import sys
+import tempfile
 from typing import Any, Mapping, Sequence
+from urllib.error import HTTPError
 from urllib.parse import unquote, urlparse
 from urllib.request import Request, urlopen
 
@@ -20,6 +22,9 @@ from mcp_broker.deployments import DeploymentError, DeploymentStore
 PULL_SCHEMA_VERSION = 1
 SAFE_CACHE_PART_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+$")
 LOCALHOST_NAMES = frozenset(("localhost", "127.0.0.1", "::1"))
+TEXT_ENCODING = "utf-8"
+FETCH_TIMEOUT_SECONDS = 10
+FETCH_HEADERS = {"X-MCP-Broker-Governance-Fetch": "present"}
 
 
 class GovernancePullError(ValueError):
@@ -33,31 +38,20 @@ def pull_assigned_bundle(
     state_dir: Path,
     auth_ref: str,
     auth_present: bool,
-) -> dict[str, object]:
+) -> dict[str, Any]:
     _require_auth(auth_ref=auth_ref, auth_present=auth_present)
     target = _target_from_assignment(assignment_decision)
     fetched_path = _fetch_source_to_temp(source_url=source_url, state_dir=state_dir)
     try:
-        validation = validate_bundle_file(fetched_path)
-    except BundleValidationError as exc:
+        cached_bundle_path = _cache_fetched_bundle(
+            fetched_path=fetched_path,
+            target=target,
+            state_dir=state_dir,
+        )
+    finally:
+        # A refused bundle must not stay behind in the state directory.
         _unlink_if_temp(fetched_path, state_dir)
-        raise GovernancePullError(str(exc)) from exc
-
-    _validate_target_matches_bundle(target=target, validation=validation)
-    digest = target["digest"]["value"]
-    cache_dir = (
-        state_dir.expanduser()
-        / "governance-pull"
-        / "cache"
-        / _safe_cache_part(str(target["bundle_id"]))
-        / _safe_cache_part(str(target["version"]))
-        / _safe_cache_part(str(digest))
-    )
-    cached_bundle_path = cache_dir / "bundle.json"
-    cache_record_path = cache_dir / "pull-record.json"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    _copy_or_replace(fetched_path, cached_bundle_path)
-    _unlink_if_temp(fetched_path, state_dir)
+    cache_record_path = cached_bundle_path.with_name("pull-record.json")
 
     record = {
         "schema_version": PULL_SCHEMA_VERSION,
@@ -139,7 +133,8 @@ def _require_auth(*, auth_ref: str, auth_present: bool) -> None:
 def _target_from_assignment(assignment_decision: Mapping[str, Any]) -> dict[str, Any]:
     if assignment_decision.get("schema_version") != PULL_SCHEMA_VERSION:
         raise GovernancePullError("unsupported assignment decision schema_version")
-    if not str(assignment_decision.get("assignment_id", "")).strip():
+    assignment_id = assignment_decision.get("assignment_id")
+    if assignment_id is None or not str(assignment_id).strip():
         raise GovernancePullError("assignment_id is required")
     target = assignment_decision.get("target")
     if not isinstance(target, Mapping):
@@ -148,14 +143,21 @@ def _target_from_assignment(assignment_decision: Mapping[str, Any]) -> dict[str,
     if not isinstance(digest, Mapping):
         raise GovernancePullError("assignment target digest is required")
     return {
-        "bundle_id": str(target["bundle_id"]),
-        "version": str(target["version"]),
-        "channel": str(target["channel"]),
+        "bundle_id": _target_field(target, "bundle_id"),
+        "version": _target_field(target, "version"),
+        "channel": _target_field(target, "channel"),
         "digest": {
-            "algorithm": str(digest["algorithm"]),
-            "value": str(digest["value"]).lower(),
+            "algorithm": _target_field(digest, "algorithm", prefix="digest."),
+            "value": _target_field(digest, "value", prefix="digest.").lower(),
         },
     }
+
+
+def _target_field(holder: Mapping[str, Any], name: str, *, prefix: str = "") -> str:
+    value = holder.get(name)
+    if value is None:
+        raise GovernancePullError(f"assignment target field is required: {prefix}{name}")
+    return str(value)
 
 
 def _fetch_source_to_temp(*, source_url: str, state_dir: Path) -> Path:
@@ -172,17 +174,71 @@ def _fetch_source_to_temp(*, source_url: str, state_dir: Path) -> Path:
     raise GovernancePullError("governance fetch supports only file:// or localhost URLs")
 
 
-def _fetch_localhost_url(*, source_url: str, state_dir: Path) -> Path:
-    temp_dir = state_dir.expanduser() / "governance-pull" / "tmp"
-    temp_dir.mkdir(parents=True, exist_ok=True)
-    temp_path = temp_dir / "fetched-bundle.json.tmp"
-    request = Request(source_url, headers={"X-MCP-Broker-Governance-Fetch": "present"})
+def _cache_fetched_bundle(
+    *,
+    fetched_path: Path,
+    target: Mapping[str, Any],
+    state_dir: Path,
+) -> Path:
     try:
-        with urlopen(request, timeout=10) as response:
-            temp_path.write_bytes(response.read())
+        validation = validate_bundle_file(fetched_path)
+    except BundleValidationError as exc:
+        raise GovernancePullError(str(exc)) from exc
+
+    _validate_target_matches_bundle(target=target, validation=validation)
+    digest = target["digest"]["value"]
+    cache_dir = (
+        state_dir.expanduser()
+        / "governance-pull"
+        / "cache"
+        / _safe_cache_part(str(target["bundle_id"]))
+        / _safe_cache_part(str(target["version"]))
+        / _safe_cache_part(str(digest))
+    )
+    cached_bundle_path = cache_dir / "bundle.json"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    _copy_or_replace(fetched_path, cached_bundle_path)
+    return cached_bundle_path
+
+
+def _fetch_temp_dir(state_dir: Path) -> Path:
+    # Normalized as mkstemp normalizes it, so a fetched file compares equal.
+    return Path(os.path.abspath(state_dir.expanduser())) / "governance-pull" / "tmp"
+
+
+def _fetch_localhost_url(
+    *,
+    source_url: str,
+    state_dir: Path,
+    timeout_seconds: float = FETCH_TIMEOUT_SECONDS,
+) -> Path:
+    # timeout_seconds is a seam for tests; production always takes the default.
+    temp_dir = _fetch_temp_dir(state_dir)
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    request = Request(source_url, headers=FETCH_HEADERS)
+    try:
+        with urlopen(request, timeout=timeout_seconds) as response:
+            payload = response.read()
+        # Each fetch gets its own file, so two pulls never share one.
+        return _write_new_file(temp_dir, payload)
     except OSError as exc:
+        if isinstance(exc, HTTPError):
+            # An error response still holds its connection.
+            exc.close()
         raise GovernancePullError(f"governance fetch failed: {exc}") from exc
-    return temp_path
+
+
+def _write_new_file(directory: Path, payload: bytes) -> Path:
+    descriptor, name = tempfile.mkstemp(dir=directory)
+    path = Path(name)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(payload)
+    except OSError:
+        # The file is this call's own, made a moment ago in a private directory.
+        path.unlink()
+        raise
+    return path
 
 
 def _validate_target_matches_bundle(
@@ -197,6 +253,8 @@ def _validate_target_matches_bundle(
     if target["digest"]["algorithm"] != validation["checksum_algorithm"]:
         raise GovernancePullError("assigned bundle digest mismatch")
     bundle = _load_json_mapping(Path(str(validation["bundle_path"])))
+    if target["channel"] != bundle["channel"]:
+        raise GovernancePullError("assigned bundle target mismatch")
     actual_digest = str(bundle["checksum"]["value"]).lower()
     if target["digest"]["value"] != actual_digest:
         raise GovernancePullError("assigned bundle digest mismatch")
@@ -242,16 +300,15 @@ def _copy_or_replace(source_path: Path, destination_path: Path) -> None:
 
 
 def _unlink_if_temp(path: Path, state_dir: Path) -> None:
-    try:
-        path.relative_to(state_dir.expanduser() / "governance-pull" / "tmp")
-    except ValueError:
-        return
-    path.unlink(missing_ok=True)
+    # A fetched file sits directly in the temp directory. A source merely named
+    # through it, such as "tmp/../bundle.json", belongs to the caller.
+    if path.parent == _fetch_temp_dir(state_dir):
+        path.unlink(missing_ok=True)
 
 
 def _load_json_mapping(path: Path) -> dict[str, Any]:
-    with path.expanduser().open("r", encoding="utf-8") as handle:
-        loaded = json.load(handle)
+    # Decoded from bytes, so the host locale never chooses the encoding.
+    loaded = json.loads(path.expanduser().read_bytes().decode(TEXT_ENCODING))
     if not isinstance(loaded, dict):
         raise GovernancePullError(f"expected JSON object: {path}")
     return loaded
@@ -259,10 +316,8 @@ def _load_json_mapping(path: Path) -> dict[str, Any]:
 
 def _write_json_atomic(path: Path, payload: Mapping[str, object]) -> None:
     tmp_path = path.with_name(f"{path.name}.tmp")
-    tmp_path.write_text(
-        json.dumps(payload, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    tmp_path.write_bytes(text.encode(TEXT_ENCODING))
     os.replace(tmp_path, path)
 
 

@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from http.client import IncompleteRead
+import itertools
 import json
 import os
 import threading
+import time
 import urllib.error
 import urllib.request
 from typing import Any
@@ -21,6 +25,14 @@ MCP_PROTOCOL_VERSION_HEADER = "MCP-Protocol-Version"
 MCP_SESSION_ID_HEADER = "Mcp-Session-Id"
 CONTENT_TYPE_HEADER = "Content-Type"
 RETRYABLE_HTTP_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+# A tool may have acted before a 500 or a gateway error came back, so a call is
+# sent again only when the upstream says it did not take the request.
+TOOL_CALL_RETRYABLE_STATUS_CODES = frozenset({429, 503})
+# A call may spend this many request timeouts in total: the handshake, its
+# notification and the request. Reopening an expired session spends from the
+# same allowance, so it cannot multiply how long a caller waits.
+CALL_BUDGET_STEPS = 3
+READ_PIECE_BYTES = 64 * 1024
 
 
 class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
@@ -57,7 +69,7 @@ _HTTP_OPENER = urllib.request.build_opener(_RefuseRedirects)
 def _open(
     request: urllib.request.Request,
     *,
-    timeout: int,
+    timeout: float,
     opener: Any | None = None,
 ) -> Any:
     """Send one request, so the network boundary is a name the tests can stand in for.
@@ -77,6 +89,14 @@ class HttpUpstreamTimeout(HttpUpstreamError):
     """Raised when a remote HTTP upstream does not respond before the deadline."""
 
 
+class HttpSessionExpired(HttpUpstreamError):
+    """Raised when the upstream no longer knows the session a request carried."""
+
+    def __init__(self, message: str, session_id: str) -> None:
+        super().__init__(message)
+        self.session_id = session_id
+
+
 class HttpUpstreamClient:
     def __init__(
         self,
@@ -84,6 +104,7 @@ class HttpUpstreamClient:
         *,
         environ: Mapping[str, str] | None = None,
         open_request: Callable[..., Any] | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.upstream = upstream
         self._environ = os.environ if environ is None else environ
@@ -92,9 +113,18 @@ class HttpUpstreamClient:
         # its own opener, instead of patching a global that every other client
         # in the same run would see.
         self._open_request = _open if open_request is None else open_request
-        self._next_id = 0
+        # Under the interpreter lock, next() on a count is one step, so callers
+        # never share an id. A free-threaded build would need a lock here.
+        self._request_ids = itertools.count()
         self._initialized = False
         self._session_id: str | None = None
+        # One client serves every caller of its upstream. The handshake holds
+        # this lock, and a caller takes it only to be handed the session its
+        # request will carry, so nothing is sent between two sessions.
+        self._session_lock = threading.Lock()
+        self._clock = clock
+        # Each caller's deadline is its own: one client serves many threads.
+        self._call = threading.local()
         self._last_error: str | None = None
 
     def list_tools(self, *, timeout_seconds: int) -> list[dict[str, Any]]:
@@ -158,13 +188,82 @@ class HttpUpstreamClient:
         *,
         timeout_seconds: int,
     ) -> dict[str, Any]:
-        if not self._initialized:
-            self._initialize(timeout_seconds=timeout_seconds)
+        with self._call_budget(timeout_seconds):
+            session_id = self._ensure_session(timeout_seconds=timeout_seconds)
+            try:
+                return self._send_request(
+                    method, params, timeout_seconds=timeout_seconds, session_id=session_id
+                )
+            except HttpSessionExpired as exc:
+                # The upstream restarted and never ran the request, so it is safe
+                # to send once more. A second refusal is reported to the caller.
+                session_id = self._ensure_session(
+                    timeout_seconds=timeout_seconds,
+                    expired_session_id=exc.session_id,
+                )
+                return self._send_request(
+                    method, params, timeout_seconds=timeout_seconds, session_id=session_id
+                )
+
+    @contextmanager
+    def _call_budget(self, timeout_seconds: int) -> Iterator[None]:
+        health = self.upstream.health
+        # One step is a request with every retry and backoff it is configured for.
+        step = timeout_seconds * (health.http_retry_attempts + 1) + (
+            health.http_retry_backoff_seconds * health.http_retry_attempts
+        )
+        self._call.deadline = self._clock() + step * CALL_BUDGET_STEPS
+        try:
+            yield
+        finally:
+            self._call.deadline = None
+
+    def _step_timeout(self, timeout_seconds: int) -> float:
+        """The step's own timeout, cut to what is left of this call's allowance."""
+        deadline = getattr(self._call, "deadline", None)
+        if deadline is None:
+            return timeout_seconds
+        remaining = deadline - self._clock()
+        if remaining <= 0:
+            raise HttpUpstreamTimeout(f"upstream timed out: {self.upstream.name}")
+        return min(timeout_seconds, remaining)
+
+    def _ensure_session(
+        self,
+        *,
+        timeout_seconds: int,
+        expired_session_id: str | None = None,
+    ) -> str | None:
+        # The wait for the lock is bounded, so callers queued behind a hung
+        # handshake each give up after their own timeout instead of taking turns
+        # at it. The handshake and the request are timed separately.
+        if not self._session_lock.acquire(timeout=self._step_timeout(timeout_seconds)):
+            raise HttpUpstreamTimeout(f"upstream timed out: {self.upstream.name}")
+        try:
+            # Another caller may already have replaced the expired session.
+            current = expired_session_id is None or expired_session_id != self._session_id
+            # An expired session stays unusable even if reopening it fails.
+            self._initialized = self._initialized and current
+            if not self._initialized:
+                self._initialize(timeout_seconds=timeout_seconds)
+            return self._session_id
+        finally:
+            self._session_lock.release()
+
+    def _send_request(
+        self,
+        method: str,
+        params: dict[str, Any] | None,
+        *,
+        timeout_seconds: int,
+        session_id: str | None,
+    ) -> dict[str, Any]:
         request_id, payload = self._jsonrpc_payload(method, params)
-        response = self._post_jsonrpc(
+        response, _ = self._post_jsonrpc(
             payload,
             timeout_seconds=timeout_seconds,
             expected_id=request_id,
+            session_id=session_id,
         )
         return self._result_from_response(response, request_id)
 
@@ -177,16 +276,18 @@ class HttpUpstreamClient:
                 "clientInfo": {"name": "mcp-broker", "version": __version__},
             },
         )
-        response = self._post_jsonrpc(
-            payload,
-            timeout_seconds=timeout_seconds,
-            expected_id=request_id,
+        # No session id: a new session is asked for without an earlier one.
+        response, session_id = self._post_jsonrpc(
+            payload, timeout_seconds=timeout_seconds, expected_id=request_id
         )
         self._result_from_response(response, request_id)
         self._post_notification(
             {"jsonrpc": "2.0", "method": "notifications/initialized"},
             timeout_seconds=timeout_seconds,
+            session_id=session_id,
         )
+        # Stored only once the whole handshake has succeeded.
+        self._session_id = session_id
         self._initialized = True
 
     def _jsonrpc_payload(
@@ -194,8 +295,7 @@ class HttpUpstreamClient:
         method: str,
         params: dict[str, Any] | None,
     ) -> tuple[int, dict[str, Any]]:
-        request_id = self._next_id
-        self._next_id += 1
+        request_id = next(self._request_ids)
         payload: dict[str, Any] = {
             "jsonrpc": "2.0",
             "id": request_id,
@@ -205,8 +305,16 @@ class HttpUpstreamClient:
             payload["params"] = params
         return request_id, payload
 
-    def _post_notification(self, payload: dict[str, Any], *, timeout_seconds: int) -> None:
-        response = self._http_post(payload, timeout_seconds=timeout_seconds)
+    def _post_notification(
+        self,
+        payload: dict[str, Any],
+        *,
+        timeout_seconds: int,
+        session_id: str | None = None,
+    ) -> None:
+        response = self._http_post(
+            payload, timeout_seconds=timeout_seconds, session_id=session_id
+        )
         if not response.body:
             return
         parsed = _parse_http_response_body(response, self.upstream.name)
@@ -222,8 +330,12 @@ class HttpUpstreamClient:
         *,
         timeout_seconds: int,
         expected_id: int,
-    ) -> dict[str, Any]:
-        response = self._http_post(payload, timeout_seconds=timeout_seconds)
+        session_id: str | None = None,
+    ) -> tuple[dict[str, Any], str | None]:
+        """The matching reply, and the session id the upstream sent with it."""
+        response = self._http_post(
+            payload, timeout_seconds=timeout_seconds, session_id=session_id
+        )
         parsed = _parse_http_response_body(response, self.upstream.name)
         if _is_jsonrpc_notification(parsed):
             raise HttpUpstreamError(f"upstream returned notification only: {self.upstream.name}")
@@ -232,27 +344,40 @@ class HttpUpstreamClient:
                 f"upstream response id mismatch: {self.upstream.name}: "
                 f"expected {expected_id}, received {_response_identity(parsed)}"
             )
-        return parsed
+        return parsed, response.session_id
 
-    def _http_post(self, payload: dict[str, Any], *, timeout_seconds: int) -> "_HttpResponse":
+    def _http_post(
+        self,
+        payload: dict[str, Any],
+        *,
+        timeout_seconds: int,
+        session_id: str | None = None,
+    ) -> "_HttpResponse":
         attempts_remaining = self.upstream.health.http_retry_attempts
+        retryable = RETRYABLE_HTTP_STATUS_CODES
+        if payload.get("method") == "tools/call":
+            retryable = TOOL_CALL_RETRYABLE_STATUS_CODES
         while True:
             try:
-                return self._http_post_once(payload, timeout_seconds=timeout_seconds)
+                return self._http_post_once(
+                    payload, timeout_seconds=timeout_seconds, session_id=session_id
+                )
             except HttpUpstreamError as exc:
-                if not _is_retryable_http_error(exc) or attempts_remaining <= 0:
+                if not _is_retryable_http_error(exc, retryable) or attempts_remaining <= 0:
                     raise
                 attempts_remaining -= 1
                 if self.upstream.health.http_retry_backoff_seconds:
-                    _retry_wait(self.upstream.health.http_retry_backoff_seconds)
+                    backoff = self.upstream.health.http_retry_backoff_seconds
+                    _retry_wait(self._step_timeout(backoff))
 
     def _http_post_once(
         self,
         payload: dict[str, Any],
         *,
         timeout_seconds: int,
+        session_id: str | None = None,
     ) -> "_HttpResponse":
-        headers = self._headers()
+        headers = self._headers(session_id)
         body = json.dumps(payload, sort_keys=True).encode()
         request = urllib.request.Request(
             self.upstream.command,
@@ -261,21 +386,26 @@ class HttpUpstreamClient:
             method="POST",
         )
         try:
-            with self._open_request(request, timeout=timeout_seconds) as response:
-                response_body = response.read()
-                session_id = response.headers.get(MCP_SESSION_ID_HEADER)
-                if session_id:
-                    self._session_id = session_id
+            with self._open_request(
+                request, timeout=self._step_timeout(timeout_seconds)
+            ) as response:
+                response_body = self._read_body(response, timeout_seconds)
                 return _HttpResponse(
                     status=response.status,
                     content_type=response.headers.get(CONTENT_TYPE_HEADER, ""),
                     body=response_body,
+                    session_id=response.headers.get(MCP_SESSION_ID_HEADER) or None,
                 )
         except urllib.error.HTTPError as exc:
             status_code = exc.code
             exc.close()
+            message = f"upstream HTTP request failed: {self.upstream.name}: status {status_code}"
+            if status_code == 404 and session_id is not None:
+                raise HttpSessionExpired(message, session_id) from exc
+            raise HttpUpstreamError(message) from exc
+        except IncompleteRead as exc:
             raise HttpUpstreamError(
-                f"upstream HTTP request failed: {self.upstream.name}: status {status_code}"
+                f"upstream response cut short: {self.upstream.name}"
             ) from exc
         except TimeoutError as exc:
             raise HttpUpstreamTimeout(f"upstream timed out: {self.upstream.name}") from exc
@@ -286,7 +416,29 @@ class HttpUpstreamClient:
                 f"upstream HTTP request failed: {self.upstream.name}: {exc.reason}"
             ) from exc
 
-    def _headers(self) -> dict[str, str]:
+    def _read_body(self, response: Any, timeout_seconds: int) -> bytes:
+        """The whole body, read a piece at a time within the call's allowance.
+
+        The socket timeout bounds one wait for data, so a single `read()` lets a
+        body that keeps trickling in outlast the call.
+        """
+        pieces: list[bytes] = []
+        while True:
+            piece = response.read1(READ_PIECE_BYTES)
+            if not piece:
+                break
+            pieces.append(piece)
+            # A body that is all here is kept, however late; waiting for more
+            # of one is what the allowance stops.
+            if response.length != 0:
+                self._step_timeout(timeout_seconds)
+        body = b"".join(pieces)
+        # read1 ends quietly when the connection closes early; read() does not.
+        if response.length:
+            raise IncompleteRead(body, response.length)
+        return body
+
+    def _headers(self, session_id: str | None = None) -> dict[str, str]:
         headers = {
             "Accept": "application/json, text/event-stream",
             CONTENT_TYPE_HEADER: "application/json",
@@ -297,8 +449,8 @@ class HttpUpstreamClient:
         if token is not None:
             headers["Authorization"] = f"Bearer {token}"
         headers.update(self._configured_headers(resolved))
-        if self._session_id is not None:
-            headers[MCP_SESSION_ID_HEADER] = self._session_id
+        if session_id:
+            headers[MCP_SESSION_ID_HEADER] = session_id
         return headers
 
     def _resolved_environment(self) -> dict[str, str]:
@@ -412,10 +564,18 @@ class HttpUpstreamClient:
 
 
 class _HttpResponse:
-    def __init__(self, *, status: int, content_type: str, body: bytes) -> None:
+    def __init__(
+        self,
+        *,
+        status: int,
+        content_type: str,
+        body: bytes,
+        session_id: str | None = None,
+    ) -> None:
         self.status = status
         self.content_type = content_type
         self.body = body
+        self.session_id = session_id
 
 
 def _parse_http_response_body(response: _HttpResponse, upstream_name: str) -> dict[str, Any]:
@@ -460,13 +620,16 @@ def _response_identity(message: dict[str, Any]) -> str:
     return ", ".join(parts)
 
 
-def _is_retryable_http_error(error: HttpUpstreamError) -> bool:
+def _is_retryable_http_error(
+    error: HttpUpstreamError,
+    status_codes: frozenset[int] = RETRYABLE_HTTP_STATUS_CODES,
+) -> bool:
     message = str(error)
-    for status_code in RETRYABLE_HTTP_STATUS_CODES:
+    for status_code in status_codes:
         if f"status {status_code}" in message:
             return True
     return False
 
 
-def _retry_wait(backoff_seconds: int) -> None:
+def _retry_wait(backoff_seconds: float) -> None:
     threading.Event().wait(backoff_seconds)

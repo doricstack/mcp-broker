@@ -2,7 +2,8 @@ from __future__ import annotations
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
-from typing import Any
+import time
+from typing import Any, cast
 import pytest
 pytestmark = pytest.mark.unit
 class FakeMcpHttpServer:
@@ -17,9 +18,21 @@ class FakeMcpHttpServer:
         list_response_id: int | str | None = None,
         method_statuses: dict[str, list[int]] | None = None,
         redirect_to: str | None = None,
+        issues_sessions: bool = True,
+        call_session_id: str | None = None,
+        call_body_pieces: int = 1,
+        call_body_pause_seconds: float = 0.0,
+        call_body_missing_bytes: int = 0,
+        call_body_sized: bool = True,
     ) -> None:
         self.status = status
         self.redirect_to = redirect_to
+        self.issues_sessions = issues_sessions
+        self.call_session_id = call_session_id
+        self.call_body_pieces = call_body_pieces
+        self.call_body_pause_seconds = call_body_pause_seconds
+        self.call_body_missing_bytes = call_body_missing_bytes
+        self.call_body_sized = call_body_sized
         self.method_statuses = {
             method: list(statuses) for method, statuses in (method_statuses or {}).items()
         }
@@ -42,8 +55,7 @@ class FakeMcpHttpServer:
 
     @property
     def url(self) -> str:
-        host, port = self._server.server_address
-        return f"http://{host}:{port}/mcp"
+        return f"http://127.0.0.1:{self._server.server_port}/mcp"
 
     def __enter__(self) -> "FakeMcpHttpServer":
         self._thread.start()
@@ -53,6 +65,11 @@ class FakeMcpHttpServer:
         self._server.shutdown()
         self._thread.join(timeout=2)
         self._server.server_close()
+
+    def _next_session_id(self) -> str | None:
+        if not self.issues_sessions:
+            return None
+        return "session-" + str(sum(1 for r in self.records if r["method"] == "initialize"))
 
     def _handler(self) -> type[BaseHTTPRequestHandler]:
         owner = self
@@ -95,7 +112,8 @@ class FakeMcpHttpServer:
                             "capabilities": {},
                             "serverInfo": {"name": "fake-remote-repo", "version": "1.0.0"},
                         },
-                        session_id="session-1",
+                        # A real server never issues the same id twice.
+                        session_id=owner._next_session_id(),
                     )
                     return
                 if payload.get("method") == "notifications/initialized":
@@ -120,6 +138,10 @@ class FakeMcpHttpServer:
                     self._send_json(
                         payload["id"],
                         {"content": [{"type": "text", "text": "repo result"}]},
+                        session_id=owner.call_session_id,
+                        pieces=owner.call_body_pieces,
+                        missing_bytes=owner.call_body_missing_bytes,
+                        sized=owner.call_body_sized,
                     )
                     return
                 self.send_response(500)
@@ -127,7 +149,7 @@ class FakeMcpHttpServer:
                 self.send_header("Connection", "close")
                 self.end_headers()
 
-            def log_message(self, *_args: object) -> None:
+            def log_message(self, format: str, *args: Any) -> None:
                 return
 
             def _send_json(
@@ -136,6 +158,9 @@ class FakeMcpHttpServer:
                 result: dict[str, Any],
                 *,
                 session_id: str | None = None,
+                pieces: int = 1,
+                missing_bytes: int = 0,
+                sized: bool = True,
             ) -> None:
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -145,9 +170,22 @@ class FakeMcpHttpServer:
                 body = json.dumps(
                     {"jsonrpc": "2.0", "id": request_id, "result": result},
                 ).encode("utf-8")
-                self.send_header("Content-Length", str(len(body)))
+                # Without a length the body ends where the connection closes.
+                if sized:
+                    self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(body)
+                self._write_body(body[: len(body) - missing_bytes], pieces)
+
+            def _write_body(self, body: bytes, pieces: int) -> None:
+                size = -(-len(body) // pieces)
+                try:
+                    for start in range(0, len(body), size):
+                        self.wfile.write(body[start : start + size])
+                        if pieces > 1:
+                            time.sleep(owner.call_body_pause_seconds)
+                except (BrokenPipeError, ConnectionResetError):
+                    # The client gave up on a slow body, which a test asks for.
+                    return
 
             def _send_sse(self, request_id: int, result: dict[str, Any]) -> None:
                 response_id = owner.list_response_id
@@ -412,7 +450,7 @@ def test_http_upstream_does_not_retry_non_retryable_status() -> None:
     from mcp_broker.schema import HealthPolicy
     from mcp_broker.upstream_http import HttpUpstreamClient, HttpUpstreamError
 
-    with FakeMcpHttpServer(method_statuses={"tools/list": [404, 200]}) as server:
+    with FakeMcpHttpServer(method_statuses={"tools/list": [400, 200]}) as server:
         upstream = UpstreamConfig(
             name="remote",
             command=server.url,
@@ -421,7 +459,7 @@ def test_http_upstream_does_not_retry_non_retryable_status() -> None:
         )
         client = HttpUpstreamClient(upstream, environ={})
 
-        with pytest.raises(HttpUpstreamError, match="status 404"):
+        with pytest.raises(HttpUpstreamError, match="status 400"):
             client.list_tools(timeout_seconds=2)
 
     assert [record["method"] for record in server.records] == [
@@ -586,107 +624,34 @@ def test_http_upstream_public_methods_forward_timeout(
     ]
 
 @pytest.mark.error_simulation
-def test_http_upstream_jsonrpc_request_forwards_timeout_to_initialize_and_post(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from mcp_broker.config import UpstreamConfig
-    from mcp_broker.upstream_http import HttpUpstreamClient
+def test_each_request_of_a_call_carries_the_caller_timeout_and_the_session() -> None:
+    """The handshake, its notification and the call are each bounded and identified."""
+    import urllib.request
 
-    client = HttpUpstreamClient(
-        UpstreamConfig(name="remote", command="https://example.invalid/mcp", transport="http"),
-        environ={},
-    )
-    calls: list[tuple[str, int]] = []
-
-    def initialize(*, timeout_seconds: int) -> None:
-        calls.append(("initialize", timeout_seconds))
-        client._initialized = True
-
-    def post_jsonrpc(
-        payload: dict[str, Any],
-        *,
-        timeout_seconds: int,
-        expected_id: int,
-    ) -> dict[str, Any]:
-        calls.append((f"post:{payload['method']}:{expected_id}", timeout_seconds))
-        return {"jsonrpc": "2.0", "id": expected_id, "result": {"ok": True}}
-
-    monkeypatch.setattr(client, "_initialize", initialize)
-    monkeypatch.setattr(client, "_post_jsonrpc", post_jsonrpc)
-
-    assert client._jsonrpc_request("tools/list", None, timeout_seconds=31) == {"ok": True}
-    assert calls == [("initialize", 31), ("post:tools/list:0", 31)]
-
-@pytest.mark.error_simulation
-def test_http_upstream_post_helpers_forward_timeout(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from mcp_broker.config import UpstreamConfig
     from mcp_broker import upstream_http
+    from mcp_broker.config import UpstreamConfig
     from mcp_broker.upstream_http import HttpUpstreamClient
 
-    client = HttpUpstreamClient(
-        UpstreamConfig(name="remote", command="https://example.invalid/mcp", transport="http"),
-        environ={},
-    )
-    calls: list[tuple[str, int]] = []
+    sent: list[tuple[str, str | None, float]] = []
 
-    def http_post(payload: dict[str, Any], *, timeout_seconds: int) -> upstream_http._HttpResponse:
-        calls.append((str(payload["method"]), timeout_seconds))
-        if payload["method"] == "notifications/initialized":
-            return upstream_http._HttpResponse(status=202, content_type="", body=b"")
-        return upstream_http._HttpResponse(
-            status=200,
-            content_type="application/json",
-            body=b'{"jsonrpc":"2.0","id":7,"result":{"ok":true}}',
+    def record(request: urllib.request.Request, *, timeout: float) -> Any:
+        method = json.loads(cast(bytes, request.data))["method"]
+        sent.append((method, request.get_header("Mcp-session-id"), timeout))
+        return upstream_http._open(request, timeout=timeout)
+
+    with FakeMcpHttpServer() as server:
+        client = HttpUpstreamClient(
+            UpstreamConfig(name="remote", command=server.url, transport="http"),
+            environ={},
+            open_request=record,
         )
 
-    monkeypatch.setattr(client, "_http_post", http_post)
+        client.list_tools(timeout_seconds=31)
 
-    assert client._post_jsonrpc(
-        {"jsonrpc": "2.0", "id": 7, "method": "tools/list"},
-        timeout_seconds=41,
-        expected_id=7,
-    ) == {"jsonrpc": "2.0", "id": 7, "result": {"ok": True}}
-    client._post_notification(
-        {"jsonrpc": "2.0", "method": "notifications/initialized"},
-        timeout_seconds=43,
-    )
-    assert calls == [("tools/list", 41), ("notifications/initialized", 43)]
-
-@pytest.mark.error_simulation
-def test_http_upstream_initialize_forwards_timeout_to_each_post(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from mcp_broker.config import UpstreamConfig
-    from mcp_broker.upstream_http import HttpUpstreamClient
-
-    client = HttpUpstreamClient(
-        UpstreamConfig(name="remote", command="https://example.invalid/mcp", transport="http"),
-        environ={},
-    )
-    calls: list[tuple[str, int]] = []
-
-    def post_jsonrpc(
-        payload: dict[str, Any],
-        *,
-        timeout_seconds: int,
-        expected_id: int,
-    ) -> dict[str, Any]:
-        calls.append((f"request:{payload['method']}:{expected_id}", timeout_seconds))
-        return {"jsonrpc": "2.0", "id": expected_id, "result": {}}
-
-    def post_notification(payload: dict[str, Any], *, timeout_seconds: int) -> None:
-        calls.append((f"notification:{payload['method']}", timeout_seconds))
-
-    monkeypatch.setattr(client, "_post_jsonrpc", post_jsonrpc)
-    monkeypatch.setattr(client, "_post_notification", post_notification)
-
-    client._initialize(timeout_seconds=47)
-
-    assert calls == [
-        ("request:initialize:0", 47),
-        ("notification:notifications/initialized", 47),
+    assert sent == [
+        ("initialize", None, 31),
+        ("notifications/initialized", "session-1", 31),
+        ("tools/list", "session-1", 31),
     ]
 
 

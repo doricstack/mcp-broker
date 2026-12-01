@@ -1,5 +1,6 @@
 import io
 import json
+import os
 from pathlib import Path
 import signal
 import subprocess
@@ -475,6 +476,18 @@ def test_close_streams_closes_each_stream_it_is_given_and_no_other() -> None:
     assert first.closed
     assert second.closed
     assert not untouched.closed
+
+def test_close_streams_closes_a_stream_whose_reader_has_gone_and_those_after_it() -> None:
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    unsent = os.fdopen(write_end, "wb")
+    unsent.write(b"never delivered")
+    after = io.BytesIO()
+
+    close_streams(unsent, after)
+
+    assert unsent.closed
+    assert after.closed
 
 @pytest.mark.parametrize(
     ("message", "expected"),

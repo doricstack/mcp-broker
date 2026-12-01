@@ -4,6 +4,32 @@ All notable public changes will be recorded here.
 
 ## Unreleased
 
+- An HTTP upstream that restarts no longer stays broken until the broker does.
+  When a request carrying a session id is answered with 404, the broker opens a
+  new session and sends the request once more; a second refusal is reported.
+  Callers share one handshake, and each waits for it no longer than its own
+  timeout. During shutdown a call is refused instead of opening a new HTTP
+  client.
+- An HTTP upstream call, a session reopen included, spends at most three
+  steps in total. A step is one request timeout for each configured attempt
+  plus the backoffs between them. The limit is also checked between the pieces of
+  a response body, and a body that is cut off is reported as an upstream error.
+- A daemon start that fails now closes its socket, removes the socket files and
+  releases the instance lock instead of holding them until the process exits.
+  This covers a lock file that cannot be written and a thread that cannot start.
+- A step that fails while the daemon runs or stops no longer strands what comes
+  after it. A connection that gets no thread or cannot be configured is closed
+  and serving goes on. One upstream that will not stop leaves the others
+  stopped. The socket and the instance lock are released even when a stop step
+  fails, the serve loop ending stops the daemon, an interrupted
+  `serve_forever` shuts down, and a daemon object can be started again.
+- An upstream start that fails after spawning ends the process and reports why
+  the start failed, even when ending it fails too. A stop that hits an error
+  still sends the last `SIGKILL` to the group the upstream leads, collects the
+  leader and closes its pipes. Its record is removed only once the group is
+  shown to be empty.
+- A refused governance fetch closes the error response.
+
 - Stopping a stdio upstream, or restarting one that exited, no longer hangs when
   a process outside its session still holds its stderr. The thread that reads
   stderr now owns the pipe and closes it at its end. A reader still held open

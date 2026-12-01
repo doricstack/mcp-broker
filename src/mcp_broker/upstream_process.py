@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from functools import partial
 import json
@@ -33,6 +33,18 @@ STOP_TIMEOUT_SECONDS = 5.0
 KILL_WAIT_SECONDS = 0.25
 PROCESS_GROUP_VERIFY_SECONDS = 0.5
 UpstreamEventLogger = Callable[[str, str, dict[str, object]], None]
+
+
+def run_all(steps: Iterable[Callable[[], object]]) -> None:
+    """Run every release step, then raise the first failure."""
+    failure: Exception | None = None
+    for step in steps:
+        try:
+            step()
+        except Exception as exc:
+            failure = failure or exc
+    if failure is not None:
+        raise failure
 
 
 @dataclass
@@ -133,19 +145,24 @@ class UpstreamProcessSupervisor:
             self._transition(UpstreamState.BACKOFF)
             self._emit_event("upstream.backoff", state=UpstreamState.BACKOFF.value)
             raise
-        self._start_output_drainers()
-        self.record_activity()
-        self._transition(UpstreamState.RUNNING)
-        if ready_check is not None:
-            try:
+        try:
+            self._start_output_drainers()
+            self.record_activity()
+            self._transition(UpstreamState.RUNNING)
+            if ready_check is not None:
                 self._wait_until_ready(ready_check, poll_interval_seconds)
-            except (RuntimeError, TimeoutError):
+            self._emit_event("upstream.ready", state=UpstreamState.RUNNING.value, pid=self.pid)
+        except BaseException as start_failure:
+            # The caller gets no running upstream, so end the one just spawned.
+            try:
                 self.stop()
+            except Exception as rollback_failure:
+                raise start_failure from rollback_failure
+            finally:
                 self._transition(UpstreamState.FAILED)
                 self._transition(UpstreamState.BACKOFF)
                 self._emit_event("upstream.backoff", state=UpstreamState.BACKOFF.value)
-                raise
-        self._emit_event("upstream.ready", state=UpstreamState.RUNNING.value, pid=self.pid)
+            raise
 
     def stop(self, timeout_seconds: float = STOP_TIMEOUT_SECONDS) -> None:
         with self._teardown_lock:
@@ -159,20 +176,23 @@ class UpstreamProcessSupervisor:
             return
         process = self._process
         kill_wait_seconds = max(timeout_seconds, KILL_WAIT_SECONDS)
-        if not child_exited(process):
-            self._transition(UpstreamState.DRAINING)
-            self._transition(UpstreamState.STOPPING)
-            if not stop_running_child(
-                process,
-                term_wait_seconds=timeout_seconds,
-                kill_wait_seconds=kill_wait_seconds,
-                on_escalate=partial(
-                    self._emit_event, "upstream.kill", signal="SIGKILL", reason="stop_timeout"
-                ),
-            ):
-                self._transition(UpstreamState.FAILED)
-                raise subprocess.TimeoutExpired(self.upstream.command, kill_wait_seconds)
-        owns_group = signal_child_group(process, signal.SIGKILL)
+        try:
+            if not child_exited(process):
+                self._transition(UpstreamState.DRAINING)
+                self._transition(UpstreamState.STOPPING)
+                if not stop_running_child(
+                    process,
+                    term_wait_seconds=timeout_seconds,
+                    kill_wait_seconds=kill_wait_seconds,
+                    on_escalate=partial(
+                        self._emit_event, "upstream.kill", signal="SIGKILL", reason="stop_timeout"
+                    ),
+                ):
+                    self._transition(UpstreamState.FAILED)
+                    raise subprocess.TimeoutExpired(self.upstream.command, kill_wait_seconds)
+        finally:
+            # Reached when a step above fails too: the group must not outlive this.
+            owns_group = signal_child_group(process, signal.SIGKILL)
         # The last group signal has gone, so the leader can give up its number.
         process.wait(timeout=kill_wait_seconds)
         self._process = None
@@ -309,14 +329,26 @@ class UpstreamProcessSupervisor:
     def _start_output_drainers(self) -> None:
         process = self._process
         assert process is not None
-        self._stdout_drainer = _start_drainer(
-            cast(BinaryIO, process.stdout),
-            self.state_dir / "stdout.log",
-        )
-        self._stderr_drainer = _start_drainer(
-            cast(BinaryIO, process.stderr),
-            self.state_dir / "stderr.log",
-        )
+        stdout = cast(BinaryIO, process.stdout)
+        stderr = cast(BinaryIO, process.stderr)
+        drained: list[BinaryIO] = []
+        try:
+            self._stdout_drainer = _start_drainer(
+                stdout, self.state_dir / "stdout.log", self._start_thread
+            )
+            drained.append(stdout)
+            self._stderr_drainer = _start_drainer(
+                stderr, self.state_dir / "stderr.log", self._start_thread
+            )
+            drained.append(stderr)
+        finally:
+            # A drainer closes its pipe. A pipe that got none is closed here.
+            for pipe in (stdout, stderr):
+                if pipe not in drained:
+                    pipe.close()
+
+    def _start_thread(self, thread: threading.Thread) -> None:
+        thread.start()
 
     def _join_output_drainers(self) -> None:
         for drainer in (self._stdout_drainer, self._stderr_drainer):
@@ -414,8 +446,7 @@ class UpstreamProcessRegistry:
         return supervisor
 
     def stop_all(self) -> None:
-        for supervisor in self._supervisors.values():
-            supervisor.stop()
+        run_all(supervisor.stop for supervisor in self._supervisors.values())
 
     @staticmethod
     def _registry_key(
@@ -433,21 +464,23 @@ class UpstreamProcessRegistry:
 def _start_drainer(
     pipe: BinaryIO,
     log_path: Path,
+    start_thread: Callable[[threading.Thread], None] = threading.Thread.start,
 ) -> threading.Thread:
     thread = threading.Thread(
         target=_drain_pipe,
         args=(pipe, log_path),
         daemon=True,
     )
-    thread.start()
+    start_thread(thread)
     return thread
 
 
 def _drain_pipe(pipe: BinaryIO, log_path: Path) -> None:
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    with pipe, log_path.open("ab") as log_file:
-        chunk = pipe.readline()
-        while chunk != b"":
-            log_file.write(chunk)
-            log_file.flush()
+    with pipe:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("ab") as log_file:
             chunk = pipe.readline()
+            while chunk != b"":
+                log_file.write(chunk)
+                log_file.flush()
+                chunk = pipe.readline()

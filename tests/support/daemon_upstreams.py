@@ -34,7 +34,9 @@ class UpstreamHarness(BrokerDaemonUpstreamMixin):
         ] = {}
         self._stdio_upstreams_lock = threading.Lock()
         self._upstreams_shutdown = False
+        self._retiring_upstreams: dict[str | tuple[str, str], threading.Event] = {}
         self._http_upstreams: dict[str, HttpUpstreamClientProtocol] = {}
+        self._http_upstreams_lock = threading.Lock()
         self.stdio_clients_to_create: list[FakeStdioClient] = []
         self.http_clients_to_create: list[FakeHttpClient] = []
         self.stdio_creates: list[dict[str, object]] = []
@@ -108,6 +110,7 @@ class FakeStdioClient:
         self.on_call = on_call
         # Satisfies StdioUpstreamClientProtocol; tests do not exercise these.
         self.upstream = UpstreamConfig(name="fake", command="fake")
+        self.status = "running"
 
     def call_tool(
         self,
@@ -131,6 +134,9 @@ class FakeStdioClient:
             raise self.list_exception
         return self.list_result
 
+    def close(self) -> tuple[int, ...]:
+        return self.stop()
+
     def stop(self) -> tuple[int, ...]:
         self.stop_calls += 1
         if self.stop_exception is not None:
@@ -139,6 +145,12 @@ class FakeStdioClient:
 
     def idle_seconds(self, *, now: float | None = None) -> float:
         return 0.0
+
+    def record_activity(self, *, monotonic_seconds: float | None = None) -> None:
+        return None
+
+    def retire_if_idle(self, idle_limit_seconds: float | None, *, now: float) -> bool:
+        return False
 
     def health_snapshot(self) -> dict[str, object]:
         return {"state": "running"}

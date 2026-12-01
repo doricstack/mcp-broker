@@ -248,6 +248,9 @@ def test_mutmut_copies_every_path_a_fixture_borrows_from_the_repo_root() -> None
     assert (ROOT / ".githooks" / "pre-commit").is_file()
     missing = [path for path in _paths_a_journey_fixture_borrows() if path not in copied_paths]
     assert missing == [], f"also_copy omits paths the journey fixture borrows: {missing}"
+    # The carve-out registry contract reads the gate's own scope from the root.
+    # Without it the baseline fails and the module under mutation goes unmeasured.
+    assert ".mutation-gate.json" in copied_paths
 
 
 def test_mutation_carveout_registry_records_config_keys_tool_incompatibility() -> None:
@@ -261,7 +264,7 @@ def test_mutation_carveout_registry_records_config_keys_tool_incompatibility() -
     assert "Approved 2026-09-05" in registry
 
 
-def test_the_active_carveout_excludes_config_keys_from_the_mutation_scope() -> None:
+def test_the_active_carveouts_are_the_only_exclusions_from_the_mutation_scope() -> None:
     """The registry's own parser is what the gate and the Makefile both read."""
     from mcp_broker.mutation_scope import load_whole_file_carveouts
 
@@ -269,9 +272,11 @@ def test_the_active_carveout_excludes_config_keys_from_the_mutation_scope() -> N
         ROOT / "docs" / "mutation-carveouts.md", repo_root=ROOT
     )
 
-    assert Path("src/mcp_broker/config_keys.py") in carveouts
-    assert len(carveouts) == 1, (
-        "a second whole-file exemption means a second engine limitation; each one "
+    assert carveouts == {
+        Path("src/mcp_broker/config_keys.py"),
+        Path("src/mcp_broker/upstream_protocols.py"),
+    }, (
+        "another whole-file exemption means another engine limitation; each one "
         "needs its own evidence and review"
     )
 
@@ -296,7 +301,10 @@ def test_the_real_contract_and_registry_name_the_same_exempt_files() -> None:
 
     check_contract_agreement(ROOT, carveouts, universe=universe)
     contract = json.loads((ROOT / ".mutation-gate.json").read_text(encoding="utf-8"))
-    assert contract["scope"]["exclude"] == ["src/mcp_broker/config_keys.py"]
+    assert contract["scope"]["exclude"] == [
+        "src/mcp_broker/config_keys.py",
+        "src/mcp_broker/upstream_protocols.py",
+    ]
 
 
 def test_mutation_carveout_registry_records_daemon_class_method_limit() -> None:

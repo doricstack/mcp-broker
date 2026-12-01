@@ -28,6 +28,8 @@ quiet = subprocess.DEVNULL
 member = subprocess.Popen([sys.executable, '-c', {_SLEEP!r}],
                           stdin=quiet, stdout=quiet, stderr=quiet)
 os.setsid()
+with open(sys.argv[1] + '.all', 'a') as handle:
+    handle.write(f'{{member.pid}} {{os.getpid()}} ')
 with open(sys.argv[1] + '.next', 'w') as handle:
     handle.write(f'{{member.pid}} {{os.getpid()}}')
 os.replace(sys.argv[1] + '.next', sys.argv[1])
@@ -154,6 +156,31 @@ def leader_whose_group_outlives_sigkill(
             if pid:
                 _signal_if_present(os.kill, pid)
         _end(process)
+
+
+@contextmanager
+def upstream_leaving_a_member(
+    directory: Path,
+) -> Iterator[tuple[list[str], Callable[[], None]]]:
+    """Arguments for an upstream whose group keeps a member SIGKILL cannot remove.
+
+    They come with a wait that returns once the latest start has its member.
+    """
+    marker = directory / "upstream-member.pids"
+    everyone = Path(f"{marker}.all")
+
+    def wait_for_member() -> None:
+        deadline = time.monotonic() + 5
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        marker.unlink()
+
+    try:
+        yield ["-c", _LEADER_IGNORING_SIGTERM, str(marker), _HOLDER], wait_for_member
+    finally:
+        if everyone.exists():
+            for pid in everyone.read_text(encoding="utf-8").split():
+                _signal_if_present(os.kill, int(pid))
 
 
 def _signal_if_present(send: Callable[[int, int], None], number: int) -> None:

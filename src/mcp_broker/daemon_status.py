@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import threading
+from typing import TYPE_CHECKING, Any
 
 from mcp_broker.config_identity import default_identity_status_payload
 from mcp_broker.break_glass import BreakGlassStore
@@ -14,11 +15,33 @@ from mcp_broker.daemon_helpers import (
     utc_timestamp as _utc_timestamp,
 )
 
+if TYPE_CHECKING:
+    from mcp_broker.config import BrokerConfig
+    from mcp_broker.runtime_reaper import RuntimePaths
+
 
 _DEFAULT_LOG_LEVEL = "info"
 
 
 class BrokerDaemonStatusMixin:
+    # Host members provided by the concrete BrokerDaemon; declared for the type
+    # checker only (never executed at runtime).
+    if TYPE_CHECKING:
+        broker_config: BrokerConfig | None
+        socket_path: Path
+        _paths: RuntimePaths
+        _log_lock: threading.Lock
+        _status_snapshot_lock: threading.Lock
+        _started_at: str | None
+        _requests_total: int
+        _request_errors_total: int
+        _last_request_method: str | None
+        _last_request_status: str | None
+
+        def _upstream_health(
+            self, *, restart_upstreams: set[str] | None = ...
+        ) -> dict[str, dict[str, object]]: ...
+
     @property
     def log_path(self) -> Path:
         return self._paths.root / "logs" / "broker.jsonl"
@@ -76,7 +99,7 @@ class BrokerDaemonStatusMixin:
         self,
         event: str,
         upstream_name: str,
-        fields: dict[str, object],
+        fields: dict[str, Any],
     ) -> None:
         self._write_log(event, upstream=upstream_name, **fields)
 

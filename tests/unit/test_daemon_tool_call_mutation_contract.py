@@ -30,6 +30,9 @@ class ExternalUpstream:
         self.list_calls.append(timeout_seconds)
         return [{"name": "search", "description": "Search records"}]
 
+    def record_activity(self, *, monotonic_seconds: float | None = None) -> None:
+        """A lookup touches the client it returns."""
+
     def health_snapshot(self) -> dict[str, object]:
         return {
             "state": "running",
@@ -39,6 +42,9 @@ class ExternalUpstream:
             "restarts": 0,
             "last_error": None,
         }
+
+    def close(self) -> list[int]:
+        return self.stop()
 
     def stop(self) -> list[int]:
         return []

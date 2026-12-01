@@ -1,6 +1,6 @@
 # Mutation carve-outs
 
-One active exemption, in the table below. Everything under Historical and
+Two active exemptions, in the table below. Everything under Historical and
 pending evidence is blockquoted: its original hash and measurement are kept, but
 both mutation consumers ignore it, so those records neither exclude a file nor
 excuse a survivor. A new exemption requires fresh evidence and independent
@@ -11,6 +11,7 @@ review before it becomes an active table row.
 | file | line range | reason class | tool signature | explanation | advisor sign-off |
 |---|---|---|---|---|---|
 | `src/mcp_broker/config_keys.py` | whole file | tool-incompatible, module-scope constants with no callable | mutmut 3.7.0; SHA-256 `21d6727707d8fe905b79e798d909f287ed90f4f4f87be33bb6262b20ec5acdc3` | The module defines no function and no class: it holds regex patterns, frozensets and constant assignments only. mutmut 3.7.0 pools a mutation by its containing top-level function and never writes a module-level one (`group_by_top_level_node` keeps only mutations under a `cst.FunctionDef`), so a slice over this file generates 177 mutations and writes zero of them; the run stops with "could not find any test case for any mutant" after the selected tests pass. The constants stay asserted through the config, schema and HTTP header tests that consume them. | Approved 2026-11-28 by independent mutation review against the hash and engine above; source or engine version drift invalidates it. |
+| `src/mcp_broker/upstream_protocols.py` | whole file | tool-incompatible, typing-only Protocol declarations | mutmut 3.7.0; SHA-256 `3e909bc0cdcce8ff85ad368758b53fdfd7cccd6b025e96c110d0555197b29cfd` | The module holds two Protocol classes, one class-level annotation, and method and property bodies that are `...`: no executable statement for the engine to change. mutmut 3.7.0 generates 0 mutants for the file, against 695 for `governance_pull.py` in the same run, so the count is not a broken generator. | Approved 2026-12-01 by independent mutation review against the hash and engine above; source or engine version drift invalidates it. |
 
 ## Historical and pending evidence
 

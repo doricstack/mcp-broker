@@ -45,6 +45,9 @@ class CreatedClient:
             "last_error": None,
         }
 
+    def close(self) -> list[int]:
+        return self.stop()
+
     def stop(self) -> list[int]:
         return []
 class RecoverableExitedClient:
@@ -452,9 +455,8 @@ def test_daemon_join_and_cleanup_are_idempotent_without_started_thread(tmp_path:
     daemon.join(timeout=0)
     daemon.join(timeout=0)
 
-    assert json.loads((tmp_path / "runtime" / "state" / "broker-status.json").read_text(encoding="utf-8"))[
-        "status"
-    ] == "stopped"
+    # It never held the lock, so the status file is not its to write.
+    assert not daemon.status_snapshot_path.exists()
 
 def test_daemon_health_reports_profile_and_configured_upstreams(tmp_path: Path) -> None:
     from mcp_broker.config import BrokerSettings, RuntimeConfig, UpstreamConfig

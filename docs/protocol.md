@@ -85,6 +85,13 @@ Configured upstreams can use:
 
 - `stdio`: a local command that speaks MCP over stdin/stdout.
 - `http`: MCP Streamable HTTP, using JSON-RPC POST and optional session reuse.
+  A 404 for a request that carried a session id means the upstream forgot the
+  session: the broker starts a new one and resends that request once. Each
+  request is bounded by the call's timeout. The whole call is bounded by three
+  steps, a step being that timeout for each configured attempt plus the
+  backoffs between them. The limit is also checked between the pieces of a
+  response body, so it can be passed by at most one wait for data. A body cut
+  short is an upstream error.
 - `sse`: treated through the HTTP client path for servers that answer with SSE
   event streams.
 

@@ -83,7 +83,8 @@ def _assignment_rules(assignment_source: Mapping[str, Any]) -> list[Mapping[str,
     for assignment in assignments:
         if not isinstance(assignment, Mapping):
             raise GovernanceAssignmentError("assignment entries must be objects")
-        if not str(assignment.get("assignment_id", "")).strip():
+        assignment_id = assignment.get("assignment_id")
+        if assignment_id is None or not str(assignment_id).strip():
             raise GovernanceAssignmentError("assignment_id is required")
         if "target" not in assignment:
             raise GovernanceAssignmentError("assignment target is required")

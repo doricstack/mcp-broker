@@ -1,18 +1,29 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import TimeoutError as FutureTimeout
+import errno
+import os
 from pathlib import Path
+import time
+from typing import Any
 
 import pytest
 
 from mcp_broker.broker import BrokerToolError
+from mcp_broker.config import BrokerConfig, BrokerSettings, RuntimeConfig, UpstreamConfig
+from mcp_broker.daemon import BrokerDaemon
 from mcp_broker.daemon_upstreams import _broker_error, _broker_timeout
 from mcp_broker.schema import AuthRepairPolicy
 from mcp_broker.upstream_http import HttpUpstreamError, HttpUpstreamTimeout
 from mcp_broker.upstream_stdio import StdioUpstreamError, StdioUpstreamTimeout
 from tests.support.daemon_upstreams import FakeHttpClient, FakeStdioClient, UpstreamHarness, _error_result, _upstream
+from tests.support.http_upstream_server import HttpUpstreamServer
 
 
 pytestmark = pytest.mark.unit
+
+CALLERS = 4
 
 
 def test_call_upstream_routes_http_without_session_context(tmp_path: Path) -> None:
@@ -481,3 +492,131 @@ def test_broker_error_helpers_return_exact_tool_error() -> None:
     assert error.message == "boom"
     assert error.upstream_name == "local"
     assert error.tool_name == "read"
+
+
+def _remote(name: str, url: str, **fields: Any) -> UpstreamConfig:
+    return UpstreamConfig(name=name, command=url, transport="http", **fields)
+
+
+def _http_daemon(tmp_path: Path, *upstreams: UpstreamConfig) -> BrokerDaemon:
+    config = BrokerConfig(
+        runtime=RuntimeConfig(
+            root=tmp_path / "runtime",
+            socket_path=tmp_path / "broker.sock",
+            log_dir=tmp_path / "runtime" / "logs",
+            state_dir=tmp_path / "runtime" / "state",
+            secrets_dir=tmp_path / "runtime" / "secrets",
+        ),
+        broker=BrokerSettings(),
+        upstreams={upstream.name: upstream for upstream in upstreams},
+    )
+    return BrokerDaemon(
+        runtime_root=config.runtime.root,
+        socket_path=config.runtime.socket_path,
+        broker_config=config,
+    )
+
+
+def test_callers_that_start_together_share_one_http_client(tmp_path: Path) -> None:
+    with HttpUpstreamServer() as server:
+        daemon = _http_daemon(tmp_path, _remote("remote", server.url))
+        with ThreadPoolExecutor(CALLERS) as pool:
+            with daemon._http_upstreams_lock:
+                asked = [pool.submit(daemon._http_client, "remote") for _ in range(CALLERS)]
+                answered, _ = wait(asked, timeout=0.2)
+                # No caller reads or fills the registry while another holds it.
+                assert not answered
+            given = [call.result(timeout=5) for call in asked]
+        for client in given:
+            client.call_tool("search", {}, timeout_seconds=5)
+
+    assert all(client is given[0] for client in given)
+    # One client is one session at the server.
+    methods = [record["method"] for record in server.records]
+    assert methods.count("initialize") == 1
+    assert methods.count("tools/call") == CALLERS
+
+
+def test_http_upstream_refuses_creation_after_shutdown_started(tmp_path: Path) -> None:
+    with HttpUpstreamServer() as server:
+        daemon = _http_daemon(tmp_path, _remote("remote", server.url))
+        daemon._shutdown_upstreams()
+
+        with pytest.raises(BrokerToolError) as exc:
+            daemon._call_http_upstream("remote", "search", {}, 9)
+
+    assert exc.value.message == "broker upstreams are shutting down"
+    # No client was made for the call: nothing reached the server.
+    assert server.records == []
+    assert daemon._upstream_health()["remote"]["state"] == "configured"
+
+
+def _write_end_once_read(pipe: Path) -> int:
+    """The write end of a named pipe, open as soon as something is reading it."""
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            return os.open(pipe, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as nobody_reading:
+            if nobody_reading.errno != errno.ENXIO or time.monotonic() > deadline:
+                raise
+            time.sleep(0.01)
+
+
+def test_status_reports_the_clients_it_found_even_if_shutdown_empties_them(
+    tmp_path: Path,
+) -> None:
+    # A status report reads each upstream's secret file in turn. Alpha's is a
+    # named pipe, so the report stays at alpha until the secret is written.
+    secret = tmp_path / "alpha.secret"
+    os.mkfifo(secret)
+    with HttpUpstreamServer() as server:
+        daemon = _http_daemon(
+            tmp_path,
+            _remote("alpha", server.url, env_files={"ALPHA_TOKEN": secret}),
+            _remote("beta", server.url),
+        )
+        daemon._call_upstream("beta", "search", {}, 5)
+        with ThreadPoolExecutor(1) as pool:
+            status = pool.submit(daemon._upstream_health)
+            try:
+                writer = _write_end_once_read(secret)
+                try:
+                    daemon._shutdown_upstreams()
+                finally:
+                    os.write(writer, b"token\n")
+                    os.close(writer)
+                report = status.result(timeout=5)
+            finally:
+                # A report that comes to the pipe late finds no file and moves on.
+                secret.unlink()
+
+    assert report["alpha"]["auth_probe"] == "credentials_present"
+    # Beta had a client with an open session when the report began.
+    assert report["beta"]["state"] == "reachable"
+    # The registry was empty before the report reached beta.
+    assert daemon._upstream_health()["beta"]["state"] == "configured"
+
+
+def test_status_reads_the_http_registry_under_its_lock(tmp_path: Path) -> None:
+    daemon = _http_daemon(tmp_path, _upstream("remote", transport="http"))
+    with ThreadPoolExecutor(1) as pool:
+        with daemon._http_upstreams_lock:
+            status = pool.submit(daemon._upstream_health)
+            with pytest.raises(FutureTimeout):
+                status.result(timeout=0.3)
+        assert status.result(timeout=5)["remote"]["state"] == "configured"
+
+
+def test_shutdown_empties_the_http_registry_under_its_lock(tmp_path: Path) -> None:
+    daemon = _http_daemon(tmp_path, _upstream("remote", transport="http"))
+    daemon._http_client("remote")
+    with ThreadPoolExecutor(1) as pool:
+        with daemon._http_upstreams_lock:
+            shutdown = pool.submit(daemon._shutdown_upstreams)
+            with pytest.raises(FutureTimeout):
+                shutdown.result(timeout=0.3)
+            assert list(daemon._http_upstreams) == ["remote"]
+        shutdown.result(timeout=5)
+
+    assert daemon._http_upstreams == {}

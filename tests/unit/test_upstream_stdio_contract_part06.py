@@ -263,7 +263,7 @@ def _script(tmp_path: Path, name: str, body: str) -> Path:
     return path
 
 @pytest.mark.error_simulation
-def test_stdio_upstream_stop_removes_metadata_by_name_when_path_not_cached(
+def test_stdio_upstream_stop_leaves_a_record_under_its_name_that_it_did_not_write(
     tmp_path: Path,
 ) -> None:
     from mcp_broker.runtime_reaper import RuntimePaths, write_process_metadata
@@ -286,7 +286,8 @@ def test_stdio_upstream_stop_removes_metadata_by_name_when_path_not_cached(
 
         client.stop()
 
-    assert not metadata_path.exists()
+    # The reaper judges it by the process it names; this client cannot.
+    assert json.loads(metadata_path.read_text(encoding="utf-8"))["pid"] == 400_999_999
     assert client._process is None
 
 def test_stdio_upstream_writes_and_removes_cached_process_metadata(
@@ -353,6 +354,26 @@ def test_stdio_upstream_remove_metadata_prefers_cached_path_over_runtime_name(
 
     assert not cached_path.exists()
     assert fallback_path.read_text(encoding="utf-8") == "fallback"
+    assert client._process_metadata_path is None
+
+def test_stdio_upstream_remove_metadata_leaves_a_record_it_did_not_write(
+    tmp_path: Path,
+) -> None:
+    from mcp_broker.runtime_reaper import RuntimePaths
+
+    paths = RuntimePaths.from_root(tmp_path / "runtime")
+    paths.ensure()
+    record = paths.upstream_pid_dir / "fake.json"
+    record.write_text('{"pid": 1}', encoding="utf-8")
+    client = StdioUpstreamProcess(
+        UpstreamConfig(name="fake", command=sys.executable),
+        runtime_state_dir=tmp_path / "state",
+        runtime_paths=paths,
+    )
+
+    client._remove_process_metadata()
+
+    assert record.read_text(encoding="utf-8") == '{"pid": 1}'
     assert client._process_metadata_path is None
 
 def test_stdio_upstream_remove_metadata_tolerates_missing_cached_path(

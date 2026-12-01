@@ -116,6 +116,12 @@ def test_reaps_exited_shared_upstream(tmp_path: Path) -> None:
         def __init__(self) -> None:
             self.stop_calls = 0
 
+        def retire_if_idle(self, idle_limit_seconds: float | None, *, now: float) -> bool:
+            return True
+
+        def close(self) -> tuple[int, ...]:
+            return self.stop()
+
         def stop(self) -> tuple[int, ...]:
             self.stop_calls += 1
             return ()
@@ -169,6 +175,9 @@ def test_identity_guard_does_not_evict_a_replacement_client(tmp_path: Path) -> N
     replacement = _client(daemon, "ps", tmp_path)
 
     class _ReplacingClient(StdioUpstreamProcess):
+        def close(self) -> tuple[int, ...]:
+            return self.stop()
+
         def stop(self) -> tuple[int, ...]:
             # Simulate a concurrent session re-creating the upstream under the
             # same key during the stop-outside-lock window.
