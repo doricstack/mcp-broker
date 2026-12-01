@@ -261,6 +261,7 @@ def test_schema_field_inventory_matches_migration_fixture() -> None:
         "clients.*.format",
         "clients.*.mcp_allowed_servers",
         "clients.*.tool_output_token_limits",
+        "clients.*.tool_timeout_sec",
         "profiles.*.allow_mutating_upstreams",
         "profiles.*.broker_tool_name_style",
         "profiles.*.client_root_match",

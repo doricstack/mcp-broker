@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,13 @@ import time
 from typing import BinaryIO, cast
 
 from mcp_broker.config import UpstreamConfig
+from mcp_broker.process_table import (
+    child_exited,
+    collect_exited_child,
+    signal_child_group,
+    stop_running_child,
+    wait_for_empty_group,
+)
 from mcp_broker.upstream_state import UpstreamState
 from mcp_broker.watchdog import (
     sample_process_group_cpu_percent,
@@ -40,6 +48,9 @@ class UpstreamProcessSupervisor:
     _stderr_drainer: threading.Thread | None = field(default=None, init=False, repr=False)
     _last_activity_monotonic: float = field(default=0.0, init=False, repr=False)
     _last_restart_monotonic: float | None = field(default=None, init=False, repr=False)
+    _teardown_lock: threading.RLock = field(
+        default_factory=threading.RLock, init=False, repr=False
+    )
 
     def __post_init__(self) -> None:
         initial_state = (
@@ -74,15 +85,16 @@ class UpstreamProcessSupervisor:
 
     @property
     def pid(self) -> int | None:
-        if self._process is None or self._process.poll() is not None:
+        process = self._process
+        if process is None or child_exited(process):
             return None
-        return self._process.pid
+        return process.pid
 
     @property
     def status(self) -> str:
         if self._process is None:
             return self._state.value if self._state == UpstreamState.DISABLED else "stopped"
-        if self._process.poll() is None:
+        if not child_exited(self._process):
             return "running"
         self._transition(UpstreamState.FAILED)
         return "exited"
@@ -99,6 +111,7 @@ class UpstreamProcessSupervisor:
             raise ValueError(f"upstream disabled: {self.upstream.name}")
         if self.status == "running":
             return
+        self._discard_exited_process()
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self._transition(UpstreamState.STARTING)
         self._emit_event("upstream.start", state=UpstreamState.STARTING.value)
@@ -135,32 +148,37 @@ class UpstreamProcessSupervisor:
         self._emit_event("upstream.ready", state=UpstreamState.RUNNING.value, pid=self.pid)
 
     def stop(self, timeout_seconds: float = STOP_TIMEOUT_SECONDS) -> None:
+        with self._teardown_lock:
+            self._stop_held(timeout_seconds)
+
+    def _stop_held(self, timeout_seconds: float) -> None:
         if self._process is None:
             if self._state != UpstreamState.DISABLED:
                 self._transition(UpstreamState.STOPPED)
                 self._emit_event("upstream.stop", state=UpstreamState.STOPPED.value)
             return
         process = self._process
-        pid = process.pid
-        process_group_id = _process_group_id(pid)
-        if process.poll() is None:
+        kill_wait_seconds = max(timeout_seconds, KILL_WAIT_SECONDS)
+        if not child_exited(process):
             self._transition(UpstreamState.DRAINING)
             self._transition(UpstreamState.STOPPING)
-            _signal_process_group(pid, signal.SIGTERM)
-            try:
-                process.wait(timeout=timeout_seconds)
-            except subprocess.TimeoutExpired:
-                self._emit_event("upstream.kill", signal="SIGKILL", reason="stop_timeout")
-                _signal_process_group(pid, signal.SIGKILL)
-                try:
-                    process.wait(timeout=max(timeout_seconds, KILL_WAIT_SECONDS))
-                except subprocess.TimeoutExpired:
-                    self._transition(UpstreamState.FAILED)
-                    raise
-        _signal_process_group(pid, signal.SIGKILL)
-        self._verify_process_group_stopped(process_group_id)
+            if not stop_running_child(
+                process,
+                term_wait_seconds=timeout_seconds,
+                kill_wait_seconds=kill_wait_seconds,
+                on_escalate=partial(
+                    self._emit_event, "upstream.kill", signal="SIGKILL", reason="stop_timeout"
+                ),
+            ):
+                self._transition(UpstreamState.FAILED)
+                raise subprocess.TimeoutExpired(self.upstream.command, kill_wait_seconds)
+        owns_group = signal_child_group(process, signal.SIGKILL)
+        # The last group signal has gone, so the leader can give up its number.
+        process.wait(timeout=kill_wait_seconds)
         self._process = None
         self._join_output_drainers()
+        if owns_group:
+            self._verify_process_group_stopped(process.pid)
         self._transition(UpstreamState.STOPPED)
         self._emit_event("upstream.stop", state=UpstreamState.STOPPED.value)
 
@@ -236,10 +254,9 @@ class UpstreamProcessSupervisor:
         pid = self.pid
         if pid is None:
             return False
-        pgid = os.getpgid(pid)
         sampler = cpu_sampler or sample_process_group_cpu_percent
         return self.kill_if_spinning(
-            cpu_percent=sampler(pgid),
+            cpu_percent=sampler(pid),
             sample_window_seconds=sample_window_seconds,
             monotonic_seconds=monotonic_seconds,
         )
@@ -264,14 +281,13 @@ class UpstreamProcessSupervisor:
         pid = self.pid
         if pid is None:
             return False
-        pgid = os.getpgid(pid)
         sampler = memory_sampler or sample_process_group_memory_mb
-        return self.kill_if_memory_over_ceiling(memory_mb=sampler(pgid))
+        return self.kill_if_memory_over_ceiling(memory_mb=sampler(pid))
 
     def _refresh_process_state(self) -> None:
         if self._process is None:
             return
-        if self._process.poll() is not None:
+        if child_exited(self._process):
             self._transition(UpstreamState.FAILED)
 
     def _wait_until_ready(
@@ -333,6 +349,16 @@ class UpstreamProcessSupervisor:
             encoding="utf-8",
         )
 
+    def _discard_exited_process(self) -> None:
+        """End what an exited leader left in its group, then collect it."""
+        with self._teardown_lock:
+            process = self._process
+            if process is None:
+                return
+            collect_exited_child(process, KILL_WAIT_SECONDS)
+            self._process = None
+            self._join_output_drainers()
+
     def _verify_process_group_stopped(
         self,
         process_group_id: int | None,
@@ -341,13 +367,7 @@ class UpstreamProcessSupervisor:
     ) -> None:
         if process_group_id is None:
             return
-        deadline = time.monotonic() + verify_seconds
-        pause = threading.Event()
-        while time.monotonic() < deadline:
-            if not _process_group_members(process_group_id):
-                return
-            pause.wait(timeout=0.01)
-        members = _process_group_members(process_group_id)
+        members = wait_for_empty_group(process_group_id, verify_seconds)
         if members:
             self._transition(UpstreamState.FAILED)
             joined = ", ".join(str(pid) for pid in members)
@@ -408,39 +428,6 @@ class UpstreamProcessRegistry:
                 raise ValueError("session_id is required for per_session upstream")
             return (upstream.name, session_id)
         return (upstream.name, None)
-
-
-def _signal_process_group(pid: int, sig: signal.Signals) -> None:
-    try:
-        os.killpg(pid, sig)
-    except (PermissionError, ProcessLookupError):
-        return
-
-
-def _process_group_id(pid: int) -> int | None:
-    try:
-        return os.getpgid(pid)
-    except ProcessLookupError:
-        return None
-
-
-def _process_group_members(process_group_id: int) -> tuple[int, ...]:
-    result = subprocess.run(
-        ["ps", "-o", "pid=", "-g", str(process_group_id)],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    return _parse_process_group_members(result.stdout)
-
-
-def _parse_process_group_members(stdout: str) -> tuple[int, ...]:
-    members: list[int] = []
-    for line in stdout.splitlines():
-        stripped = line.strip()
-        if stripped:
-            members.append(int(stripped))
-    return tuple(members)
 
 
 def _start_drainer(

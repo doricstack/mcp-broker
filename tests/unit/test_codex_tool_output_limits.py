@@ -98,6 +98,13 @@ def test_codex_render_quotes_a_tool_name_that_is_not_a_bare_key(tmp_path: Path) 
     assert '.tools."broker.call_tool"]' in rendered
 
 
+def test_the_smallest_tool_output_token_limit_is_rendered(tmp_path: Path) -> None:
+    rendered = _render(_write_config(tmp_path, "    tool_output_token_limits:\n      broker_call_tool: 1\n"))
+
+    parsed = tomllib.loads(rendered)
+    assert parsed["mcp_servers"]["mcp-broker"]["tools"] == {"broker_call_tool": {"output_token_limit": 1}}
+
+
 @pytest.mark.parametrize(
     ("block", "message"),
     [

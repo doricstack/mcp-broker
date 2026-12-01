@@ -6,24 +6,26 @@ import subprocess
 import sys
 from typing import Any, cast
 import pytest
+from tests.support.upstream_processes import child_that_leads_no_group
 from mcp_broker.config import UpstreamConfig
 from mcp_broker.upstream_process import (
     KILL_WAIT_SECONDS,
     PROCESS_GROUP_VERIFY_SECONDS,
     STOP_TIMEOUT_SECONDS,
 )
+from mcp_broker.stdio_pipes import (
+    close_streams,
+    read_stderr_chunk,
+    start_stderr_drainer,
+)
+from mcp_broker.stdio_responses import (
+    format_response_error,
+    is_jsonrpc_notification,
+)
 from mcp_broker.upstream_stdio import (
     StdioUpstreamError,
     StdioUpstreamProcess,
     StdioUpstreamTimeout,
-    _close_process_pipes,
-    _format_response_error,
-    _is_jsonrpc_notification,
-    _process_group_id,
-    _process_group_members,
-    _read_stderr_chunk,
-    _signal_process_group,
-    _start_stderr_drainer,
     _wait_for_process_group_stop,
 )
 pytestmark = pytest.mark.unit
@@ -55,7 +57,7 @@ class FilenoOnly:
         return 0
 class ExitedProcessWithPipes:
     def __init__(self, *, stdin: object | None = io.BytesIO()) -> None:
-        self.pid = 999999
+        self.pid = 999999999
         self.stdin = stdin
         self.stdout = io.BytesIO()
         self.stderr = io.BytesIO()
@@ -63,7 +65,7 @@ class ExitedProcessWithPipes:
     def poll(self) -> int:
         return 0
 class RunningProcessForHealth:
-    pid = 999998
+    pid = 999999998
     stdin = io.BytesIO()
     stdout = io.BytesIO()
     stderr = io.BytesIO()
@@ -71,7 +73,7 @@ class RunningProcessForHealth:
     def poll(self) -> None:
         return None
 class StubbornProcess:
-    pid = 999999
+    pid = 999999999
     stdin = io.BytesIO()
     stdout = io.BytesIO()
     stderr = io.BytesIO()
@@ -92,7 +94,7 @@ class StubbornProcess:
         self.returncode = 0
         return self.returncode
 class NeverExitsProcess:
-    pid = 999997
+    pid = 999999997
     stdin = io.BytesIO()
     stdout = io.BytesIO()
     stderr = io.BytesIO()
@@ -117,6 +119,9 @@ class RecordingDrainer:
 
     def join(self, *, timeout: float) -> None:
         self.join_timeouts.append(timeout)
+
+    def is_alive(self) -> bool:
+        return False
 def _script(tmp_path: Path, name: str, body: str) -> Path:
     path = tmp_path / name
     path.write_text(body.strip() + "\n", encoding="utf-8")
@@ -281,150 +286,51 @@ for line in sys.stdin:
     }
 
 @pytest.mark.error_simulation
-def test_stdio_stop_waits_after_final_process_group_cleanup(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    import mcp_broker.upstream_stdio as upstream_stdio_module
+def test_stdio_stop_waits_after_final_process_group_cleanup(tmp_path: Path) -> None:
+    reasons: list[object] = []
 
-    class SlowProcess:
-        pid = 12345
+    # The child leads no group, so every group signal misses it. It is ended once
+    # the final cleanup is announced: only the first SIGKILL went unanswered.
+    with child_that_leads_no_group() as process:
 
-        def __init__(self) -> None:
-            self.wait_timeouts: list[float] = []
-            self.returncode: int | None = None
+        def record(event: str, _upstream: str, fields: dict[str, object]) -> None:
+            if event != "upstream.kill":
+                return
+            reasons.append(fields["reason"])
+            if fields["reason"] == "final_cleanup":
+                process.kill()
 
-        def poll(self) -> int | None:
-            return self.returncode
+        client = StdioUpstreamProcess(
+            UpstreamConfig(name="fake", command=sys.executable),
+            runtime_state_dir=tmp_path / "state",
+            event_logger=record,
+        )
+        client._process = process
 
-        def wait(self, timeout: float) -> int:
-            self.wait_timeouts.append(timeout)
-            if len(self.wait_timeouts) < 3:
-                raise subprocess.TimeoutExpired(["fake"], timeout)
-            self.returncode = -signal.SIGKILL
-            return self.returncode
+        assert client.stop(timeout_seconds=0.0) == ()
 
-    process = SlowProcess()
-    client = StdioUpstreamProcess(
-        UpstreamConfig(name="fake", command=sys.executable),
-        runtime_state_dir=tmp_path / "state",
-    )
-    client._process = cast(Any, process)
-    monkeypatch.setattr(upstream_stdio_module, "_process_group_id", lambda _pid: 12345)
-    monkeypatch.setattr(upstream_stdio_module, "_wait_for_process_group_stop", lambda _pgid: ())
-    monkeypatch.setattr(upstream_stdio_module, "_signal_process_group", lambda _pid, _sig: None)
-    monkeypatch.setattr(upstream_stdio_module, "_close_process_pipes", lambda _process, include_stderr: None)
-
-    assert client.stop() == ()
-    assert process.returncode == -signal.SIGKILL
-    assert process.wait_timeouts == [
-        STOP_TIMEOUT_SECONDS,
-        max(STOP_TIMEOUT_SECONDS, KILL_WAIT_SECONDS),
-        KILL_WAIT_SECONDS,
-    ]
-    assert client.health_snapshot()["last_error"] == "upstream did not exit after SIGKILL: fake"
+        assert reasons == ["stop_timeout", "final_cleanup"]
+        assert process.returncode == -signal.SIGKILL
+        assert client.health_snapshot()["last_error"] == (
+            "upstream did not exit after SIGKILL: fake"
+        )
 
 @pytest.mark.error_simulation
-def test_stdio_stop_directly_kills_parent_after_group_cleanup_timeout(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    import mcp_broker.upstream_stdio as upstream_stdio_module
-
-    class GroupKillMissesParentProcess:
-        pid = 12345
-
-        def __init__(self) -> None:
-            self.kill_calls = 0
-            self.returncode: int | None = None
-            self.wait_timeouts: list[float] = []
-
-        def poll(self) -> int | None:
-            return self.returncode
-
-        def wait(self, timeout: float) -> int:
-            self.wait_timeouts.append(timeout)
-            if len(self.wait_timeouts) < 4:
-                raise subprocess.TimeoutExpired(["fake"], timeout)
-            self.returncode = -signal.SIGKILL
-            return self.returncode
-
-        def kill(self) -> None:
-            self.kill_calls += 1
-
-    process = GroupKillMissesParentProcess()
+def test_stdio_stop_directly_kills_parent_after_group_cleanup_timeout(tmp_path: Path) -> None:
     client = StdioUpstreamProcess(
         UpstreamConfig(name="fake", command=sys.executable),
         runtime_state_dir=tmp_path / "state",
     )
-    client._process = cast(Any, process)
-    monkeypatch.setattr(upstream_stdio_module, "_process_group_id", lambda _pid: 12345)
-    monkeypatch.setattr(upstream_stdio_module, "_wait_for_process_group_stop", lambda _pgid: ())
-    monkeypatch.setattr(upstream_stdio_module, "_signal_process_group", lambda _pid, _sig: None)
-    monkeypatch.setattr(upstream_stdio_module, "_close_process_pipes", lambda _process, include_stderr: None)
+    with child_that_leads_no_group() as process:
+        client._process = process
 
-    assert client.stop() == ()
-    assert process.kill_calls == 1
-    assert process.returncode == -signal.SIGKILL
-    assert process.wait_timeouts == [
-        STOP_TIMEOUT_SECONDS,
-        max(STOP_TIMEOUT_SECONDS, KILL_WAIT_SECONDS),
-        KILL_WAIT_SECONDS,
-        KILL_WAIT_SECONDS,
-    ]
-    assert client.health_snapshot()["last_error"] == (
-        "upstream did not exit after final SIGKILL: fake"
-    )
+        assert client.stop(timeout_seconds=0.0) == ()
 
-@pytest.mark.error_simulation
-def test_stdio_stop_final_cleanup_uses_cached_process_group_after_parent_exits(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    import mcp_broker.upstream_stdio as upstream_stdio_module
-
-    class ParentExitsAfterSigtermProcess:
-        pid = 12345
-        stdin = io.BytesIO()
-        stdout = io.BytesIO()
-        stderr = io.BytesIO()
-
-        def __init__(self) -> None:
-            self.returncode: int | None = None
-
-        def poll(self) -> int | None:
-            return self.returncode
-
-        def wait(self, *, timeout: float) -> int:
-            self.returncode = -signal.SIGTERM
-            return self.returncode
-
-    process = ParentExitsAfterSigtermProcess()
-    client = StdioUpstreamProcess(
-        UpstreamConfig(name="fake", command=sys.executable),
-        runtime_state_dir=tmp_path / "state",
-    )
-    process_group_ids = iter([4321, 4321, None])
-    killpg_calls: list[tuple[int, signal.Signals]] = []
-    client._process = cast(Any, process)
-    monkeypatch.setattr(
-        upstream_stdio_module,
-        "_process_group_id",
-        lambda _pid: next(process_group_ids),
-    )
-    monkeypatch.setattr(
-        upstream_stdio_module.os,
-        "killpg",
-        lambda pgid, sig: killpg_calls.append((pgid, sig)),
-    )
-    monkeypatch.setattr(upstream_stdio_module, "_wait_for_process_group_stop", lambda _pgid: ())
-    monkeypatch.setattr(upstream_stdio_module, "_close_process_pipes", lambda _process, include_stderr: None)
-
-    assert client.stop() == ()
-    assert killpg_calls == [
-        (4321, upstream_stdio_module.signal.SIGTERM),
-        (4321, upstream_stdio_module.signal.SIGKILL),
-    ]
+        # No group signal reaches this child, so only the direct kill ended it.
+        assert process.returncode == -signal.SIGKILL
+        assert client.health_snapshot()["last_error"] == (
+            "upstream did not exit after final SIGKILL: fake"
+        )
 
 def test_stdio_upstream_sends_exact_tool_call_payload(tmp_path: Path) -> None:
     requests_path = tmp_path / "call-requests.jsonl"
@@ -506,7 +412,7 @@ def test_stdio_stderr_drainer_stops_when_stream_is_already_closed(tmp_path: Path
     stream.close()
     log_path = tmp_path / "stderr.log"
 
-    thread = _start_stderr_drainer(stream, log_path)
+    thread = start_stderr_drainer(stream, log_path)
     thread.join(timeout=1)
 
     assert not thread.is_alive()
@@ -517,7 +423,7 @@ def test_stdio_stderr_drainer_writes_stream_and_uses_upstream_name(tmp_path: Pat
     log_path = tmp_path / "upstream-alpha" / "stderr.log"
     log_path.parent.mkdir()
 
-    thread = _start_stderr_drainer(stream, log_path)
+    thread = start_stderr_drainer(stream, log_path)
     thread.join(timeout=1)
 
     assert thread.name == "mcp-broker-stderr-upstream-alpha"
@@ -532,6 +438,10 @@ def test_stdio_stderr_drainer_reads_fixed_chunks_and_flushes_each_write(
         def __init__(self) -> None:
             self.sizes: list[int] = []
             self.reads = iter([b"first", b"second", b""])
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
 
         def read(self, size: int) -> bytes:
             self.sizes.append(size)
@@ -541,60 +451,30 @@ def test_stdio_stderr_drainer_reads_fixed_chunks_and_flushes_each_write(
     log_path = tmp_path / "upstream-alpha" / "stderr.log"
     log_path.parent.mkdir()
 
-    thread = _start_stderr_drainer(cast(Any, stream), log_path)
+    thread = start_stderr_drainer(cast(Any, stream), log_path)
     thread.join(timeout=1)
 
     assert stream.sizes == [4096, 4096, 4096]
+    assert stream.closed is True
     assert log_path.read_bytes() == b"firstsecond"
 
 def test_stdio_stderr_chunk_reader_returns_empty_for_closed_stream() -> None:
     stream = io.BytesIO(b"")
     stream.close()
 
-    assert _read_stderr_chunk(stream) == b""
+    assert read_stderr_chunk(stream) == b""
 
 def test_stdio_stderr_chunk_reader_returns_empty_for_missing_stream() -> None:
-    assert _read_stderr_chunk(None) == b""
+    assert read_stderr_chunk(None) == b""
 
-def test_close_process_pipes_closes_stderr_by_default() -> None:
-    process = cast(
-        subprocess.Popen[bytes],
-        type(
-            "FakeProcess",
-            (),
-            {
-                "stdin": io.BytesIO(),
-                "stdout": io.BytesIO(),
-                "stderr": io.BytesIO(),
-            },
-        )(),
-    )
+def test_close_streams_closes_each_stream_it_is_given_and_no_other() -> None:
+    first, second, untouched = io.BytesIO(), io.BytesIO(), io.BytesIO()
 
-    _close_process_pipes(process, include_stderr=True)
+    close_streams(first, None, second)
 
-    assert process.stdin.closed
-    assert process.stdout.closed
-    assert process.stderr.closed
-
-def test_close_process_pipes_can_leave_stderr_open_for_drainer() -> None:
-    process = cast(
-        subprocess.Popen[bytes],
-        type(
-            "FakeProcess",
-            (),
-            {
-                "stdin": io.BytesIO(),
-                "stdout": io.BytesIO(),
-                "stderr": io.BytesIO(),
-            },
-        )(),
-    )
-
-    _close_process_pipes(process, include_stderr=False)
-
-    assert process.stdin.closed
-    assert process.stdout.closed
-    assert not process.stderr.closed
+    assert first.closed
+    assert second.closed
+    assert not untouched.closed
 
 @pytest.mark.parametrize(
     ("message", "expected"),
@@ -611,7 +491,7 @@ def test_jsonrpc_notification_detection_truth_table(
     message: dict[str, Any],
     expected: bool,
 ) -> None:
-    assert _is_jsonrpc_notification(message) is expected
+    assert is_jsonrpc_notification(message) is expected
 
 @pytest.mark.parametrize(
     ("error", "formatted"),
@@ -631,4 +511,4 @@ def test_response_error_formatting_truth_table(
     error: dict[str, Any],
     formatted: str,
 ) -> None:
-    assert _format_response_error(error) == formatted
+    assert format_response_error(error) == formatted

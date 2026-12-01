@@ -10,11 +10,15 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from tests.support import signal_guard
+
+from mcp_broker.process_marker import MARKER_VARIABLE
 
 
 pytestmark = [pytest.mark.live, pytest.mark.error_simulation]
 
 ROOT = Path(__file__).resolve().parents[2]
+MARK = "live-reaper-upstream"
 
 
 @contextlib.contextmanager
@@ -52,9 +56,9 @@ def test_runtime_reaper_removes_dead_owned_pidfile(tmp_path: Path) -> None:
     metadata_path = write_process_metadata(
         paths,
         name="dead-upstream",
-        pid=999_999,
-        process_group_id=999_999,
-        broker_pid=999_998,
+        pid=400_999_999,
+        process_group_id=400_999_999,
+        broker_pid=400_999_998,
     )
 
     report = RuntimeReaper(paths).reap()
@@ -70,7 +74,7 @@ def test_runtime_reaper_preserves_unowned_pidfile(tmp_path: Path) -> None:
     paths.upstream_pid_dir.mkdir(parents=True, exist_ok=True)
     metadata_path = paths.upstream_pid_dir / "external.json"
     metadata_path.write_text(
-        '{"owner": "other", "name": "external", "pid": 999999}',
+        '{"owner": "other", "name": "external", "pid": 400999999}',
         encoding="utf-8",
     )
 
@@ -125,8 +129,8 @@ def test_runtime_reaper_removes_stale_owned_socket(tmp_path: Path) -> None:
     metadata_path = write_socket_metadata(
         paths,
         socket_name="broker.sock",
-        pid=999_999,
-        broker_pid=999_998,
+        pid=400_999_999,
+        broker_pid=400_999_998,
     )
 
     report = RuntimeReaper(paths).reap()
@@ -171,7 +175,7 @@ def test_runtime_reaper_preserves_unowned_socket_metadata(tmp_path: Path) -> Non
     paths.socket_owner_dir.mkdir(parents=True, exist_ok=True)
     metadata_path = paths.socket_owner_dir / "external.sock.json"
     metadata_path.write_text(
-        '{"owner": "other", "pid": 999999, "socket_name": "external.sock"}',
+        '{"owner": "other", "pid": 400999999, "socket_name": "external.sock"}',
         encoding="utf-8",
     )
 
@@ -194,6 +198,7 @@ def test_runtime_reaper_kills_broker_owned_orphan_group(tmp_path: Path) -> None:
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        env={**os.environ, MARKER_VARIABLE: MARK},
         start_new_session=True,
     )
     metadata_path = write_process_metadata(
@@ -201,7 +206,8 @@ def test_runtime_reaper_kills_broker_owned_orphan_group(tmp_path: Path) -> None:
         name="orphan-upstream",
         pid=process.pid,
         process_group_id=os.getpgid(process.pid),
-        broker_pid=999_998,
+        broker_pid=400_999_998,
+        marker=MARK,
     )
 
     try:
@@ -231,6 +237,7 @@ def test_runtime_reaper_kills_live_group_when_recorded_parent_exited(tmp_path: P
     subprocess.run(
         [sys.executable, str(launcher), str(child_pid_path), str(process_group_path)],
         check=True,
+        env={**os.environ, MARKER_VARIABLE: MARK},
         start_new_session=True,
     )
     child_pid = int(child_pid_path.read_text(encoding="utf-8"))
@@ -240,7 +247,8 @@ def test_runtime_reaper_kills_live_group_when_recorded_parent_exited(tmp_path: P
         name="dead-parent-live-group",
         pid=process_group_id,
         process_group_id=process_group_id,
-        broker_pid=999_998,
+        broker_pid=400_999_998,
+        marker=MARK,
     )
 
     try:
@@ -264,9 +272,9 @@ def test_make_broker_reap_invokes_runtime_reaper(tmp_path: Path) -> None:
     write_process_metadata(
         paths,
         name="make-stale",
-        pid=999_999,
-        process_group_id=999_999,
-        broker_pid=999_998,
+        pid=400_999_999,
+        process_group_id=400_999_999,
+        broker_pid=400_999_998,
     )
 
     result = subprocess.run(
@@ -294,33 +302,6 @@ def test_runtime_reaper_main_reports_no_stale_resources(
     assert captured.out == "runtime reaper found no stale broker-owned resources\n"
 
 
-def test_runtime_reaper_process_probe_permission_branches(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import mcp_broker.runtime_reaper as runtime_reaper
-
-    monkeypatch.setattr(
-        runtime_reaper.os,
-        "kill",
-        lambda *_args: (_ for _ in ()).throw(PermissionError()),
-    )
-    assert runtime_reaper._process_exists(123) is True
-
-    monkeypatch.setattr(
-        runtime_reaper.os,
-        "killpg",
-        lambda *_args: (_ for _ in ()).throw(PermissionError()),
-    )
-    assert runtime_reaper._process_group_exists(123) is True
-
-    monkeypatch.setattr(
-        runtime_reaper.os,
-        "killpg",
-        lambda *_args: (_ for _ in ()).throw(ProcessLookupError()),
-    )
-    runtime_reaper._kill_process_group(123)
-
-
 def test_make_broker_reap_cleans_upstream_after_daemon_crash(tmp_path: Path) -> None:
     runtime_root = tmp_path / "runtime"
     socket_path = Path("/tmp") / f"mcp-broker-crash-{os.getpid()}-{tmp_path.name}.sock"
@@ -339,7 +320,7 @@ def test_make_broker_reap_cleans_upstream_after_daemon_crash(tmp_path: Path) -> 
             str(daemon_ready_path),
         ],
         cwd=ROOT,
-        env=os.environ | {"PYTHONPATH": str(ROOT / "src")},
+        env=os.environ | {"PYTHONPATH": signal_guard.child_pythonpath(ROOT / "src")},
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

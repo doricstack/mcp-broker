@@ -57,6 +57,21 @@ groups whose recorded broker PID no longer exists. If an upstream parent PID has
 already exited but the recorded process group still has child members, the reaper
 kills that process group before removing the pidfile.
 
+Each record names the boot it was written in, and the reaper signals only on a
+record from the current boot. A record from another boot is removed without a
+signal. A record that names no boot never signals: it stays while its own process
+lives and is removed afterwards.
+
+An upstream record also holds `marker`, a value new at each start that the broker
+puts in the upstream's environment as `MCP_BROKER_UPSTREAM_MARKER`. The reaper
+signals a group only when the record leads it and every running member shows that
+value. A record without a marker never signals. When a member shows another value,
+none, or an environment that cannot be read, the group is left running and its
+record moves to `run/upstreams/<name>.unproven-<pid>.json`, so the next start of
+the upstream does not write over it. Each reap reports it until the group is gone.
+macOS does not let any process read the environment of an Apple platform binary,
+such as `/bin/sh` or `/usr/bin/git`, so a group holding one is always left.
+
 Broker daemon structured logs are newline-delimited JSON at
 `logs/broker.jsonl`. Each record includes `ts`, `level`, `event`, and `pid`.
 Daemon events cover lifecycle start/stop, handled socket requests, and upstream

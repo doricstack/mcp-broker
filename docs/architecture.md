@@ -57,8 +57,11 @@ unsupported memory samples do not kill the upstream.
 
 The runtime reaper owns cleanup for file-backed broker metadata. It removes
 stale broker-owned pidfiles, removes stale broker-owned socket paths only when
-their recorded owner PID is gone, and kills orphaned broker-owned process groups
-when the recorded broker PID no longer exists.
+their recorded owner PID is gone or the record is from another boot, and kills
+orphaned broker-owned process groups when the record is from the current boot,
+the recorded broker PID no longer exists, and every running member of the group
+shows the marker the broker put in that upstream's environment at start. A group
+it cannot prove is left running, and the reaper says so.
 
 The daemon uses a broker-owned lockfile under runtime `run/broker.lock` to refuse
 a second live daemon for the same runtime. It removes stale locks when the

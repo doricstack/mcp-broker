@@ -42,6 +42,21 @@ Expected result: `make doctor` reports no stale broker-owned resources.
 
 If broker-owned process IDs remain after `make broker-reap`, do not restart clients yet. Fix the reaper path first, then rerun the same three commands. The broker must not start new upstreams while old broker-owned process groups remain alive.
 
+Three cases need a manual stop. Find the processes with `ps` and end them
+yourself.
+
+- The reaper never signals on a pidfile that names no boot or no marker, which
+  includes pidfiles written by an earlier build. Once that upstream's own process
+  has exited, the pidfile is removed and any child it left behind keeps running.
+- The reaper reports `left running, not proven to be the upstream's, record kept`
+  when a member of the group does not show the upstream's marker, or its
+  environment cannot be read. On macOS that includes every Apple platform binary,
+  so a shell wrapper that does not `exec` its server leaves the group running. The
+  record is at `run/upstreams/<name>.unproven-<pid>.json`, where `<pid>` is also
+  the process group number.
+- A descendant that starts a session of its own (`setsid`) is outside the group
+  and the session the broker looks in. Neither stop nor the reaper sees it.
+
 ## Socket Conflicts
 
 Symptoms:

@@ -413,7 +413,8 @@ def test_json_line_serializes_dataclasses_paths_none_and_bool_values() -> None:
         )
     ) == (
         '{"backup_path": null, "client_name": "codex", "codex_apps_policy_result": null, '
-        '"dry_run": true, "rendered_path": "/tmp/rendered.toml", "target_path": "/tmp/target.toml"}\n'
+        '"dry_run": true, "rendered_path": "/tmp/rendered.toml", "target_path": "/tmp/target.toml", '
+        '"warnings": []}\n'
     )
 
 def test_backup_path_creates_empty_backup_for_missing_source(tmp_path: Path) -> None:

@@ -199,6 +199,11 @@
         "codex_apps_policy": {
           "$ref": "#/$defs/codexAppsPolicy"
         },
+        "tool_timeout_sec": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400
+        },
         "tool_output_token_limits": {
           "type": "object",
           "propertyNames": {

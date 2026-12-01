@@ -5,26 +5,40 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import threading
+import time
 from typing import Any, cast
 import pytest
+from tests.support.upstream_processes import (
+    child_that_leads_no_group,
+    exited_leader,
+    leader_whose_group_outlives_sigkill,
+    running_leader,
+)
 from mcp_broker.config import UpstreamConfig
+from mcp_broker.process_table import (
+    group_members,
+    signal_child_group,
+    signal_group,
+    wait_for_empty_group,
+)
 from mcp_broker.upstream_process import (
     KILL_WAIT_SECONDS,
     PROCESS_GROUP_VERIFY_SECONDS,
     STOP_TIMEOUT_SECONDS,
 )
+from mcp_broker.stdio_pipes import (
+    read_stderr_chunk,
+    start_stderr_drainer,
+)
+from mcp_broker.stdio_responses import (
+    format_response_error,
+    is_jsonrpc_notification,
+)
 from mcp_broker.upstream_stdio import (
     StdioUpstreamError,
     StdioUpstreamProcess,
     StdioUpstreamTimeout,
-    _close_process_pipes,
-    _format_response_error,
-    _is_jsonrpc_notification,
-    _process_group_id,
-    _process_group_members,
-    _read_stderr_chunk,
-    _signal_process_group,
-    _start_stderr_drainer,
     _wait_for_process_group_stop,
 )
 pytestmark = pytest.mark.unit
@@ -56,7 +70,7 @@ class FilenoOnly:
         return 0
 class ExitedProcessWithPipes:
     def __init__(self, *, stdin: object | None = io.BytesIO()) -> None:
-        self.pid = 999999
+        self.pid = 999999999
         self.stdin = stdin
         self.stdout = io.BytesIO()
         self.stderr = io.BytesIO()
@@ -64,53 +78,12 @@ class ExitedProcessWithPipes:
     def poll(self) -> int:
         return 0
 class RunningProcessForHealth:
-    pid = 999998
+    pid = 999999998
     stdin = io.BytesIO()
     stdout = io.BytesIO()
     stderr = io.BytesIO()
 
     def poll(self) -> None:
-        return None
-class StubbornProcess:
-    pid = 999999
-    stdin = io.BytesIO()
-    stdout = io.BytesIO()
-    stderr = io.BytesIO()
-
-    def __init__(self) -> None:
-        self.waits = 0
-        self.returncode: int | None = None
-        self.wait_timeouts: list[float] = []
-
-    def poll(self) -> int | None:
-        return self.returncode
-
-    def wait(self, *, timeout: float) -> int:
-        self.waits += 1
-        self.wait_timeouts.append(timeout)
-        if self.waits == 1:
-            raise subprocess.TimeoutExpired("fake", timeout)
-        self.returncode = 0
-        return self.returncode
-class NeverExitsProcess:
-    pid = 999997
-    stdin = io.BytesIO()
-    stdout = io.BytesIO()
-    stderr = io.BytesIO()
-
-    def __init__(self) -> None:
-        self.waits = 0
-        self.wait_timeouts: list[float] = []
-
-    def poll(self) -> None:
-        return None
-
-    def wait(self, *, timeout: float) -> int:
-        self.waits += 1
-        self.wait_timeouts.append(timeout)
-        raise subprocess.TimeoutExpired("fake", timeout)
-
-    def kill(self) -> None:
         return None
 class RecordingDrainer:
     def __init__(self) -> None:
@@ -118,6 +91,32 @@ class RecordingDrainer:
 
     def join(self, *, timeout: float) -> None:
         self.join_timeouts.append(timeout)
+
+    def is_alive(self) -> bool:
+        return False
+
+
+def _closed_pipes(process: subprocess.Popen[bytes]) -> list[bool]:
+    streams = (process.stdin, process.stdout, process.stderr)
+    return [stream is not None and stream.closed for stream in streams]
+
+
+def _late_drainer(
+    process: subprocess.Popen[bytes], stderr_closed: list[bool]
+) -> threading.Thread:
+    """Still reading after stdout closes, then notes whether stderr is still open."""
+
+    def drain() -> None:
+        deadline = time.monotonic() + 10
+        while not _closed_pipes(process)[1] and time.monotonic() < deadline:
+            time.sleep(0.01)
+        time.sleep(KILL_WAIT_SECONDS / 5)
+        stderr_closed.append(_closed_pipes(process)[2])
+        # A drainer owns the pipe it reads, and closes it when it is done.
+        assert process.stderr is not None
+        process.stderr.close()
+
+    return threading.Thread(target=drain, daemon=True)
 
 
 def test_stdio_upstream_initial_state_is_explicit(tmp_path: Path) -> None:
@@ -133,6 +132,7 @@ def test_stdio_upstream_initial_state_is_explicit(tmp_path: Path) -> None:
     assert client.session_context == {}
     assert client._process_metadata_name == client.upstream.name
     assert client._process is None
+    assert client._process_marker is None
     assert client._runtime_paths is None
     assert client._event_logger is None
     assert client._next_id == 0
@@ -223,84 +223,40 @@ def test_stdio_upstream_metadata_writer_requires_process_and_runtime_paths(
 
 
 @pytest.mark.error_simulation
-def test_stdio_upstream_stop_records_first_sigkill_timeout(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from mcp_broker import upstream_stdio
+def test_stdio_upstream_stop_records_first_sigkill_timeout(tmp_path: Path) -> None:
+    with child_that_leads_no_group() as process:
 
-    class ExitsAfterGroupCheck:
-        pid = 999_996
-        stdin = io.BytesIO()
-        stdout = io.BytesIO()
-        stderr = io.BytesIO()
+        def end_at_final_cleanup(event: str, _upstream: str, fields: dict[str, object]) -> None:
+            if event == "upstream.kill" and fields["reason"] == "final_cleanup":
+                process.kill()
 
-        def __init__(self) -> None:
-            self.exited = False
+        client = StdioUpstreamProcess(
+            UpstreamConfig(name="fake", command=sys.executable),
+            runtime_state_dir=tmp_path / "state",
+            event_logger=end_at_final_cleanup,
+        )
+        client._process = process
 
-        def poll(self) -> int | None:
-            return 0 if self.exited else None
+        client.stop(timeout_seconds=0.0)
 
-        def wait(self, *, timeout: float) -> int:
-            raise subprocess.TimeoutExpired("fake", timeout)
-
-    process = ExitsAfterGroupCheck()
-    client = StdioUpstreamProcess(
-        UpstreamConfig(name="fake", command=sys.executable),
-        runtime_state_dir=tmp_path / "state",
-    )
-    client._process = cast(Any, process)
-    monkeypatch.setattr(upstream_stdio, "_signal_process_group", lambda *_args: None)
-    monkeypatch.setattr(
-        upstream_stdio,
-        "_wait_for_process_group_stop",
-        lambda _pgid: setattr(process, "exited", True) or (),
-    )
-
-    client.stop()
-
-    assert client._last_error == "upstream did not exit after SIGKILL: fake"
+        assert client._last_error == "upstream did not exit after SIGKILL: fake"
 
 
 @pytest.mark.error_simulation
 def test_stdio_upstream_stop_records_final_sigkill_timeout_before_direct_kill(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from mcp_broker import upstream_stdio
-
-    class ExitsAfterDirectKill:
-        pid = 999_995
-        stdin = io.BytesIO()
-        stdout = io.BytesIO()
-        stderr = io.BytesIO()
-
-        def __init__(self) -> None:
-            self.killed = False
-
-        def poll(self) -> int | None:
-            return 0 if self.killed else None
-
-        def wait(self, *, timeout: float) -> int:
-            if not self.killed:
-                raise subprocess.TimeoutExpired("fake", timeout)
-            return 0
-
-        def kill(self) -> None:
-            self.killed = True
-
-    process = ExitsAfterDirectKill()
     client = StdioUpstreamProcess(
         UpstreamConfig(name="fake", command=sys.executable),
         runtime_state_dir=tmp_path / "state",
     )
-    client._process = cast(Any, process)
-    monkeypatch.setattr(upstream_stdio, "_signal_process_group", lambda *_args: None)
-    monkeypatch.setattr(upstream_stdio, "_wait_for_process_group_stop", lambda _pgid: ())
+    with child_that_leads_no_group() as process:
+        client._process = process
 
-    client.stop()
+        client.stop(timeout_seconds=0.0)
 
-    assert client._last_error == "upstream did not exit after final SIGKILL: fake"
+        assert process.returncode == -signal.SIGKILL
+        assert client._last_error == "upstream did not exit after final SIGKILL: fake"
 def _script(tmp_path: Path, name: str, body: str) -> Path:
     path = tmp_path / name
     path.write_text(body.strip() + "\n", encoding="utf-8")
@@ -309,17 +265,15 @@ def _script(tmp_path: Path, name: str, body: str) -> Path:
 @pytest.mark.error_simulation
 def test_stdio_upstream_stop_removes_metadata_by_name_when_path_not_cached(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from mcp_broker import upstream_stdio
     from mcp_broker.runtime_reaper import RuntimePaths, write_process_metadata
 
     paths = RuntimePaths.from_root(tmp_path / "runtime")
     metadata_path = write_process_metadata(
         paths,
         name="fake",
-        pid=999_999,
-        process_group_id=999_999,
+        pid=400_999_999,
+        process_group_id=400_999_999,
         broker_pid=os.getpid(),
     )
     client = StdioUpstreamProcess(
@@ -327,20 +281,18 @@ def test_stdio_upstream_stop_removes_metadata_by_name_when_path_not_cached(
         runtime_state_dir=tmp_path / "state",
         runtime_paths=paths,
     )
-    client._process = cast(Any, StubbornProcess())
-    monkeypatch.setattr(upstream_stdio.os, "killpg", lambda _pid, _sig: None)
-    monkeypatch.setattr(upstream_stdio, "_wait_for_process_group_stop", lambda _pgid: ())
+    with exited_leader() as process:
+        client._process = process
 
-    client.stop()
+        client.stop()
 
     assert not metadata_path.exists()
     assert client._process is None
 
 def test_stdio_upstream_writes_and_removes_cached_process_metadata(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from mcp_broker import runtime_reaper, upstream_stdio
+    from mcp_broker import runtime_reaper
     from mcp_broker.runtime_reaper import RuntimePaths
 
     paths = RuntimePaths.from_root(tmp_path / "runtime")
@@ -349,31 +301,35 @@ def test_stdio_upstream_writes_and_removes_cached_process_metadata(
         runtime_state_dir=tmp_path / "state",
         runtime_paths=paths,
     )
-    client._process = cast(Any, RunningProcessForHealth())
-    monkeypatch.setattr(upstream_stdio.os, "getpgid", lambda pid: pid + 1)
-    monkeypatch.setattr(upstream_stdio.os, "getpid", lambda: 222)
-    # Identity is read from the live process table, so pin it per pid: the two
-    # numbers below name no process on the host.
-    monkeypatch.setattr(runtime_reaper, "process_start_time", lambda pid: f"t{pid}")
-
-    client._write_process_metadata()
-
     metadata_path = paths.upstream_pid_dir / "fake.json"
-    assert client._process_metadata_path == metadata_path
-    assert json.loads(metadata_path.read_text(encoding="utf-8")) == {
-        "broker_pid": 222,
-        "broker_start_time": "t222",
-        "name": "fake",
-        "owner": "mcp-broker",
-        "pid": 999998,
-        "process_group_id": 999999,
-        "start_time": "t999998",
-    }
 
-    client._remove_process_metadata()
+    with running_leader() as process:
+        client._process = process
+        client._process_marker = "recorded-mark"
+        client._write_process_metadata()
+        started = runtime_reaper.process_start_time(process.pid)
+        broker_started = runtime_reaper.process_start_time(os.getpid())
 
-    assert not metadata_path.exists()
-    assert client._process_metadata_path is None
+        assert started is not None and broker_started is not None
+        assert client._process_metadata_path == metadata_path
+        assert json.loads(metadata_path.read_text(encoding="utf-8")) == {
+            "boot_id": runtime_reaper.boot_identity(),
+            "broker_pid": os.getpid(),
+            "broker_start_time": broker_started,
+            "marker": "recorded-mark",
+            "name": "fake",
+            "owner": "mcp-broker",
+            "pid": process.pid,
+            # The spawn starts a session, so the leader's number names the group.
+            "process_group_id": process.pid,
+            "start_time": started,
+        }
+
+        client._remove_process_metadata()
+
+        assert not metadata_path.exists()
+        assert client._process_metadata_path is None
+        client.stop()
 
 def test_stdio_upstream_remove_metadata_prefers_cached_path_over_runtime_name(
     tmp_path: Path,
@@ -413,171 +369,103 @@ def test_stdio_upstream_remove_metadata_tolerates_missing_cached_path(
     assert client._process_metadata_path is None
 
 @pytest.mark.error_simulation
-def test_stdio_upstream_stop_handles_parent_that_survives_sigkill(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from mcp_broker import upstream_stdio
-
+def test_stdio_upstream_stop_handles_parent_that_survives_sigkill(tmp_path: Path) -> None:
+    asked: list[int] = []
+    # No process survives SIGKILL, so the direct kill is handed in and sends none.
     client = StdioUpstreamProcess(
         UpstreamConfig(name="fake", command=sys.executable),
         runtime_state_dir=tmp_path / "state",
+        direct_kill=lambda process: asked.append(process.pid),
     )
-    process = NeverExitsProcess()
-    monkeypatch.setattr(
-        upstream_stdio.os,
-        "getpgid",
-        lambda _pid: (_ for _ in ()).throw(ProcessLookupError),
-    )
-    client._process = cast(Any, process)
+    with child_that_leads_no_group() as process:
+        client._process = process
 
-    assert client.stop() == ()
+        stop_seconds = 4 * KILL_WAIT_SECONDS
+        started = time.monotonic()
+        assert client.stop(timeout_seconds=stop_seconds) == ()
 
-    assert process.waits == 4
-    assert process.wait_timeouts == [
-        STOP_TIMEOUT_SECONDS,
-        max(STOP_TIMEOUT_SECONDS, KILL_WAIT_SECONDS),
-        KILL_WAIT_SECONDS,
-        KILL_WAIT_SECONDS,
-    ]
-    assert client.health_snapshot()["last_error"] == "upstream did not exit after direct SIGKILL: fake"
-    assert client._process is None
-
-@pytest.mark.error_simulation
-def test_stdio_process_group_wait_reports_remaining_members(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from mcp_broker import upstream_stdio
-
-    times = iter([0.0, 0.0, 1.0])
-    monkeypatch.setattr(upstream_stdio.time, "monotonic", lambda: next(times))
-    monkeypatch.setattr(upstream_stdio, "_process_group_members", lambda _pgid: (111, 222))
-
-    assert upstream_stdio._wait_for_process_group_stop(999) == (111, 222)
-
-def test_stdio_process_group_wait_uses_strict_deadline_and_final_poll(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from mcp_broker import upstream_stdio
-
-    times = iter([0.0, 0.0, PROCESS_GROUP_VERIFY_SECONDS])
-    groups: list[int | None] = []
-
-    def fake_members(process_group_id: int | None) -> tuple[int, ...]:
-        groups.append(process_group_id)
-        return (process_group_id or 0,)
-
-    monkeypatch.setattr(upstream_stdio.time, "monotonic", lambda: next(times))
-    monkeypatch.setattr(upstream_stdio, "_process_group_members", fake_members)
-
-    assert _wait_for_process_group_stop(999) == (999,)
-    assert groups == [999, 999]
-
-def test_stdio_process_group_wait_polls_until_group_is_empty(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from mcp_broker import upstream_stdio
-
-    times = iter([0.0, 0.0, 0.1])
-    seen_groups: list[int] = []
-    waits: list[float] = []
-    members = iter([(111,), ()])
-
-    class Pause:
-        def wait(self, *, timeout: float) -> bool:
-            waits.append(timeout)
-            return False
-
-    def fake_members(process_group_id: int) -> tuple[int, ...]:
-        seen_groups.append(process_group_id)
-        return next(members)
-
-    monkeypatch.setattr(upstream_stdio.time, "monotonic", lambda: next(times))
-    monkeypatch.setattr(upstream_stdio.threading, "Event", Pause)
-    monkeypatch.setattr(upstream_stdio, "_process_group_members", fake_members)
-
-    assert _wait_for_process_group_stop(999) == ()
-    assert seen_groups == [999, 999]
-    assert waits == [0.01]
-
-def test_stdio_process_group_members_parses_ps_output(monkeypatch: pytest.MonkeyPatch) -> None:
-    from mcp_broker import upstream_stdio
-
-    class Completed:
-        stdout = " 111\n\n 222\n"
-
-    monkeypatch.setattr(upstream_stdio.subprocess, "run", lambda *_, **__: Completed())
-
-    assert upstream_stdio._process_group_members(999) == (111, 222)
-
-def test_stdio_process_group_members_uses_non_throwing_ps_invocation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls: list[tuple[list[str], dict[str, object]]] = []
-
-    class Completed:
-        stdout = " 333 \n444\n"
-
-    def fake_run(args: list[str], **kwargs: object) -> Completed:
-        calls.append((args, kwargs))
-        return Completed()
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-
-    assert _process_group_members(777) == (333, 444)
-    assert calls == [
-        (
-            ["ps", "-o", "pid=", "-g", "777"],
-            {"check": False, "capture_output": True, "text": True},
+        # The stop timeout after SIGTERM and again after SIGKILL, then the kill
+        # wait after the final signal and after the direct kill.
+        assert time.monotonic() - started >= 2 * stop_seconds + 2 * KILL_WAIT_SECONDS
+        assert asked == [process.pid]
+        assert process.returncode is None
+        assert client.health_snapshot()["last_error"] == (
+            "upstream did not exit after direct SIGKILL: fake"
         )
-    ]
-
-def test_stdio_process_group_members_returns_empty_tuple_for_empty_ps_output(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    class Completed:
-        stdout = "\n   \n"
-
-    monkeypatch.setattr(subprocess, "run", lambda *_args, **_kwargs: Completed())
-
-    assert _process_group_members(777) == ()
+        assert client._process is None
 
 @pytest.mark.error_simulation
-def test_stdio_process_group_helpers_ignore_vanished_or_forbidden_processes(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from mcp_broker import upstream_stdio
+def test_stdio_process_group_wait_reports_the_members_still_there_at_the_deadline() -> None:
+    with running_leader() as leader:
+        started = time.monotonic()
 
-    signals: list[signal.Signals] = []
+        assert _wait_for_process_group_stop(leader.pid) == (leader.pid,)
 
-    def missing_group(_pid: int) -> int:
-        raise ProcessLookupError
+        assert time.monotonic() - started >= PROCESS_GROUP_VERIFY_SECONDS
+        assert leader.poll() is None
 
-    def forbidden_signal(_pid: int, sig: signal.Signals) -> None:
-        signals.append(sig)
-        raise PermissionError
+def test_a_group_wait_with_no_time_left_still_looks_once() -> None:
+    with running_leader() as leader:
+        assert wait_for_empty_group(leader.pid, 0) == (leader.pid,)
 
-    monkeypatch.setattr(upstream_stdio.os, "getpgid", missing_group)
-    monkeypatch.setattr(upstream_stdio.os, "killpg", forbidden_signal)
+    assert wait_for_empty_group(leader.pid, 0) == ()
 
-    assert _process_group_id(999) is None
-    _signal_process_group(999, signal.SIGTERM)
-    assert signals == [signal.SIGTERM]
+def test_a_group_wait_returns_as_soon_as_the_group_empties() -> None:
+    with running_leader() as leader:
 
-def test_stdio_process_group_helpers_call_success_paths(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    groups: list[int] = []
-    signals: list[tuple[int, signal.Signals]] = []
+        def end_the_leader() -> None:
+            leader.kill()
+            leader.wait(timeout=5)
 
-    monkeypatch.setattr(os, "getpgid", lambda pid: groups.append(pid) or 1234)
-    monkeypatch.setattr(os, "killpg", lambda pid, sig: signals.append((pid, sig)))
+        ending = threading.Timer(0.2, end_the_leader)
+        started = time.monotonic()
+        ending.start()
+        try:
+            remaining = wait_for_empty_group(leader.pid, 20)
+        finally:
+            ending.join(timeout=5)
 
-    assert _process_group_id(999) == 1234
-    _signal_process_group(1234, signal.SIGKILL)
+        assert remaining == ()
+        assert 0.2 <= time.monotonic() - started < 10
 
-    assert groups == [999]
-    assert signals == [(1234, signal.SIGKILL)]
+def test_stdio_process_group_members_finds_a_group_that_is_not_a_session() -> None:
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        preexec_fn=os.setpgrp,
+    )
+    try:
+        assert os.getsid(process.pid) != process.pid
+        assert group_members(process.pid) == (process.pid,)
+    finally:
+        process.kill()
+        process.wait(timeout=5)
+
+    assert group_members(process.pid) == ()
+
+@pytest.mark.error_simulation
+def test_stdio_process_group_helpers_ignore_vanished_or_forbidden_processes() -> None:
+    with child_that_leads_no_group() as follower:
+        # No group carries this number: the kernel answers that none exists.
+        signal_group(follower.pid, signal.SIGTERM)
+        assert follower.poll() is None
+
+    # A group holding only an exited leader: macOS refuses it, Linux accepts it.
+    with exited_leader() as leader:
+        signal_group(leader.pid, signal.SIGTERM)
+        assert leader.returncode is None
+
+def test_stdio_process_group_helpers_call_success_paths() -> None:
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        start_new_session=True,
+    )
+    try:
+        assert signal_child_group(process, signal.SIGKILL) is True
+
+        assert process.wait(timeout=5) == -signal.SIGKILL
+    finally:
+        process.kill()
+        process.wait(timeout=5)
 
 def test_stdio_process_group_wait_returns_empty_for_missing_group() -> None:
     from mcp_broker import upstream_stdio
@@ -585,42 +473,117 @@ def test_stdio_process_group_wait_returns_empty_for_missing_group() -> None:
     assert upstream_stdio._wait_for_process_group_stop(None) == ()
 
 @pytest.mark.error_simulation
-def test_stdio_start_restarts_without_stderr_drainer(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from mcp_broker import upstream_stdio
+def test_stdio_start_restarts_without_stderr_drainer(tmp_path: Path) -> None:
+    client = StdioUpstreamProcess(
+        UpstreamConfig(name="fake", command=str(tmp_path / "absent")),
+        runtime_state_dir=tmp_path / "state",
+    )
+    client._stderr_drainer = None
 
+    with exited_leader() as process:
+        client._process = process
+        with pytest.raises(StdioUpstreamError, match="upstream failed to start: fake: .*absent"):
+            client._start()
+
+    assert client.health_snapshot()["restarts"] == 1
+
+def _process_ignoring_sigterm() -> subprocess.Popen[bytes]:
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "print('ready', flush=True); time.sleep(30)",
+        ],
+        stdout=subprocess.PIPE,
+        start_new_session=True,
+    )
+    assert process.stdout is not None
+    assert process.stdout.readline() == b"ready\n"
+    return process
+
+
+@pytest.mark.error_simulation
+def test_stdio_upstream_stop_handles_missing_and_stubborn_process(tmp_path: Path) -> None:
     client = StdioUpstreamProcess(
         UpstreamConfig(name="fake", command=sys.executable),
         runtime_state_dir=tmp_path / "state",
     )
-    client._process = cast(Any, ExitedProcessWithPipes())
-    client._stderr_drainer = None
-    monkeypatch.setattr(
-        upstream_stdio.subprocess,
-        "Popen",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("spawn failed")),
+    assert client.stop() == ()
+    process = _process_ignoring_sigterm()
+    client._process = cast(Any, process)
+
+    assert client.stop(timeout_seconds=0.2) == ()
+
+    assert process.returncode == -signal.SIGKILL
+    assert client._process is None
+
+
+@pytest.mark.error_simulation
+def test_stdio_upstream_stop_uses_process_group_and_cleanup_contract(
+    tmp_path: Path,
+) -> None:
+    events: list[dict[str, object]] = []
+    client = StdioUpstreamProcess(
+        UpstreamConfig(name="fake", command=sys.executable),
+        runtime_state_dir=tmp_path / "state",
+        event_logger=lambda event, upstream, fields: events.append(
+            {"event": event, "upstream": upstream} | fields
+        ),
     )
+    metadata_path = tmp_path / "fake.json"
+    metadata_path.write_text("metadata", encoding="utf-8")
+    client._process_metadata_path = metadata_path
 
-    with pytest.raises(StdioUpstreamError, match="upstream failed to start: fake: spawn failed"):
-        client._start()
+    stderr_closed: list[bool] = []
 
-    assert client.health_snapshot()["restarts"] == 1
+    with leader_whose_group_outlives_sigkill(tmp_path) as (process, member):
+        drainer = _late_drainer(process, stderr_closed)
+        drainer.start()
+        client._process = process
+        client._stderr_drainer = drainer
 
-def test_stdio_close_process_pipes_skips_missing_stream_and_optional_stderr() -> None:
-    process = ExitedProcessWithPipes(stdin=None)
+        assert client.stop(timeout_seconds=0.2) == (member,)
 
-    _close_process_pipes(cast(Any, process), include_stderr=False)
+        assert process.returncode == -signal.SIGKILL
+        # Stop waited for the drainer, and left it stderr to finish reading.
+        assert stderr_closed == [False]
+        assert _closed_pipes(process) == [True, True, True]
 
-    assert process.stdout.closed is True
-    assert process.stderr.closed is False
+    assert client._stderr_drainer is None
+    assert metadata_path.exists()
+    assert client._process_metadata_path == metadata_path
+    assert events == [
+        {
+            "event": "upstream.kill",
+            "upstream": "fake",
+            "signal": "SIGKILL",
+            "reason": "stop_timeout",
+        },
+        {
+            "event": "upstream.kill",
+            "upstream": "fake",
+            "signal": "SIGKILL",
+            "reason": "final_cleanup",
+        },
+        {"event": "upstream.stop", "upstream": "fake", "state": "stopped"},
+    ]
 
-def test_stdio_close_process_pipes_closes_stderr_by_default() -> None:
-    process = ExitedProcessWithPipes()
 
-    _close_process_pipes(cast(Any, process), include_stderr=True)
+@pytest.mark.error_simulation
+def test_stdio_upstream_stop_handles_process_group_signal_errors(tmp_path: Path) -> None:
+    reasons: list[object] = []
+    client = StdioUpstreamProcess(
+        UpstreamConfig(name="fake", command=sys.executable),
+        runtime_state_dir=tmp_path / "state",
+        event_logger=lambda event, _upstream, fields: reasons.append(fields.get("reason")),
+    )
+    # All three group signals fail for real: no group carries this child's number.
+    with child_that_leads_no_group() as process:
+        client._process = process
 
-    assert process.stdin.closed is True
-    assert process.stdout.closed is True
-    assert process.stderr.closed is True
+        assert client.stop(timeout_seconds=0.0) == ()
+
+        assert reasons == ["stop_timeout", "final_cleanup", None]
+        assert process.returncode == -signal.SIGKILL
+        assert client._process is None

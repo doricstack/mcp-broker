@@ -5,6 +5,7 @@ from __future__ import annotations
 from mcp_broker.request_metadata import outbound_request_metadata
 from mcp_broker.elicitation import client_capabilities, relay_request, ElicitationRelayError
 
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -17,14 +18,30 @@ from typing import IO, Any, Callable, cast
 
 from mcp_broker import __version__
 from mcp_broker.config import UpstreamConfig
+from mcp_broker.process_marker import MARKER_VARIABLE, new_marker
+from mcp_broker.process_table import (
+    child_exited,
+    collect_exited_child,
+    signal_child_group,
+    stop_running_child,
+    wait_for_empty_group,
+    wait_for_exit,
+)
 from mcp_broker.protocol import SUPPORTED_PROTOCOL_VERSIONS
 from mcp_broker.runtime_reaper import RuntimePaths, write_process_metadata
+from mcp_broker.stdio_pipes import close_streams, send_bytes, start_stderr_drainer
+from mcp_broker.stdio_responses import (
+    format_response_error,
+    is_jsonrpc_notification,
+    response_identity,
+    response_is_not_initialized,
+)
 from mcp_broker.upstream_process import (
     KILL_WAIT_SECONDS,
     PROCESS_GROUP_VERIFY_SECONDS,
     STOP_TIMEOUT_SECONDS,
 )
-from mcp_broker.watchdog import sample_process_group_cpu_percent, sample_process_group_memory_mb
+from mcp_broker.watchdog import sample_process_group
 
 
 class StdioUpstreamError(Exception):
@@ -36,6 +53,11 @@ class StdioUpstreamTimeout(StdioUpstreamError):
 
 
 UpstreamEventLogger = Callable[[str, str, dict[str, object]], None]
+ProcessGroupSampler = Callable[[int], tuple[float, float | None]]
+
+
+def _kill_leader(process: subprocess.Popen[bytes]) -> None:
+    process.kill()
 
 
 class StdioUpstreamProcess:
@@ -48,8 +70,10 @@ class StdioUpstreamProcess:
         event_logger: UpstreamEventLogger | None = None,
         runtime_paths: RuntimePaths | None = None,
         process_metadata_name: str | None = None,
+        direct_kill: Callable[[subprocess.Popen[bytes]], None] = _kill_leader,
     ) -> None:
         self.upstream = upstream
+        self._direct_kill = direct_kill
         self.runtime_state_dir = runtime_state_dir
         self.session_context = {} if session_context is None else session_context
         self._event_logger = event_logger
@@ -57,8 +81,12 @@ class StdioUpstreamProcess:
         self._process_metadata_name = process_metadata_name or upstream.name
         self._process: subprocess.Popen[bytes] | None = None
         self._process_metadata_path: Path | None = None
+        # The mark of the current start, which its descendants inherit.
+        self._process_marker: str | None = None
         self._stderr_drainer: threading.Thread | None = None
         self._lock = threading.Lock()
+        # One teardown at a time: stop() also runs outside the call lock.
+        self._teardown_lock = threading.RLock()
         # Dedicated tiny lock for the activity timestamp. NEVER the call lock
         # (self._lock) - that one is held for a full upstream round-trip, and the
         # idle janitor must read the timestamp without stalling behind a slow call.
@@ -70,6 +98,10 @@ class StdioUpstreamProcess:
         self._initialized = False
         self._client_capabilities: dict[str, Any] = {}
         self._stdout_buffer = b""
+        # Held for each use of stdin or stdout that returns at once, and to close
+        # them, so a closed descriptor number is never used again by mistake.
+        self._pipe_lock = threading.Lock()
+        self._abandoned_drainers: list[threading.Thread] = []
 
     def __del__(self) -> None:
         try:
@@ -170,36 +202,37 @@ class StdioUpstreamProcess:
             self._last_error = None
             return tools
 
-    def health_snapshot(self) -> dict[str, object]:
+    def health_snapshot(
+        self, *, sampler: ProcessGroupSampler = sample_process_group
+    ) -> dict[str, object]:
         pid = self.pid
         if pid is None:
             return self._inactive_health(self.status)
-        try:
-            process_group_id = os.getpgid(pid)
-        except ProcessLookupError:
+        cpu_percent, memory_mb = sampler(pid)
+        if self.pid != pid:
             return self._inactive_health("exited")
         return {
             "state": "running",
             "pid": pid,
-            "cpu_percent": sample_process_group_cpu_percent(process_group_id),
-            "memory_mb": sample_process_group_memory_mb(process_group_id),
+            "cpu_percent": cpu_percent,
+            "memory_mb": memory_mb,
             "restarts": self._restart_count,
             "last_error": self._last_error,
-        }
+        } | self._abandoned_health()
 
     @property
     def pid(self) -> int | None:
-        if self._process is None or self._process.poll() is not None:
+        process = self._process
+        if process is None or child_exited(process):
             return None
-        return self._process.pid
+        return process.pid
 
     @property
     def status(self) -> str:
-        if self._process is None:
+        process = self._process
+        if process is None:
             return "configured"
-        if self._process.poll() is None:
-            return "running"
-        return "exited"
+        return "exited" if child_exited(process) else "running"
 
     def ensure_running(self) -> None:
         with self._lock:
@@ -215,45 +248,44 @@ class StdioUpstreamProcess:
                 ) from exc
             self._last_error = None
 
-    def stop(self) -> tuple[int, ...]:
+    def stop(self, timeout_seconds: float = STOP_TIMEOUT_SECONDS) -> tuple[int, ...]:
+        with self._teardown_lock:
+            return self._stop_held(timeout_seconds)
+
+    def _stop_held(self, timeout_seconds: float) -> tuple[int, ...]:
         process = self._process
         if process is None:
             return ()
-        process_group_id = _process_group_id(process.pid)
-        if process.poll() is None:
-            _signal_process_group(process_group_id, signal.SIGTERM)
-            try:
-                process.wait(timeout=STOP_TIMEOUT_SECONDS)
-            except subprocess.TimeoutExpired:
-                self._emit_event("upstream.kill", signal="SIGKILL", reason="stop_timeout")
-                _signal_process_group(process_group_id, signal.SIGKILL)
-                try:
-                    process.wait(timeout=max(STOP_TIMEOUT_SECONDS, KILL_WAIT_SECONDS))
-                except subprocess.TimeoutExpired:
-                    self._last_error = f"upstream did not exit after SIGKILL: {self.upstream.name}"
+        if not child_exited(process) and not stop_running_child(
+            process,
+            term_wait_seconds=timeout_seconds,
+            kill_wait_seconds=max(timeout_seconds, KILL_WAIT_SECONDS),
+            on_escalate=partial(
+                self._emit_event, "upstream.kill", signal="SIGKILL", reason="stop_timeout"
+            ),
+        ):
+            self._last_error = f"upstream did not exit after SIGKILL: {self.upstream.name}"
         self._emit_event("upstream.kill", signal="SIGKILL", reason="final_cleanup")
-        _signal_process_group(process_group_id, signal.SIGKILL)
-        remaining_processes = _wait_for_process_group_stop(process_group_id)
-        if process.poll() is None:
+        owns_group = signal_child_group(process, signal.SIGKILL)
+        # The last group signal has gone, so the leader can give up its number.
+        if wait_for_exit(process, KILL_WAIT_SECONDS):
+            # It has exited, so collecting it cannot block.
+            process.wait()
+        else:
+            self._last_error = f"upstream did not exit after final SIGKILL: {self.upstream.name}"
             try:
+                self._direct_kill(process)
                 process.wait(timeout=KILL_WAIT_SECONDS)
-            except subprocess.TimeoutExpired:
-                self._last_error = f"upstream did not exit after final SIGKILL: {self.upstream.name}"
-                try:
-                    process.kill()
-                    process.wait(timeout=KILL_WAIT_SECONDS)
-                except (OSError, subprocess.TimeoutExpired):
-                    self._last_error = (
-                        f"upstream did not exit after direct SIGKILL: {self.upstream.name}"
-                    )
-        _close_process_pipes(process, include_stderr=False)
+            except (OSError, subprocess.TimeoutExpired):
+                self._last_error = (
+                    f"upstream did not exit after direct SIGKILL: {self.upstream.name}"
+                )
+        remaining_processes = _wait_for_process_group_stop(process.pid if owns_group else None)
+        self._close_request_pipes(process)
         self._process = None
         if not remaining_processes:
             self._remove_process_metadata()
-        if self._stderr_drainer is not None:
-            self._stderr_drainer.join(timeout=KILL_WAIT_SECONDS)
-            self._stderr_drainer = None
-        _close_process_pipes(process, include_stderr=True)
+        self._release_stderr(process)
         self._emit_event("upstream.stop", state="stopped")
         return remaining_processes
 
@@ -278,24 +310,30 @@ class StdioUpstreamProcess:
             "memory_mb": None,
             "restarts": self._restart_count,
             "last_error": self._last_error,
-        }
+        } | self._abandoned_health()
+
+    def _abandoned_health(self) -> dict[str, object]:
+        """Count the stderr readers still held open, naming them only while any are.
+
+        Health takes no lock, so this reads the list and leaves it alone.
+        """
+        held = sum(drainer.is_alive() for drainer in self._abandoned_drainers)
+        return {"abandoned_stderr_drainers": held} if held else {}
 
     def _start(self) -> None:
-        if self._process is not None and self._process.poll() is None:
+        if self._process is not None and not child_exited(self._process):
             return
         if self._process is not None:
-            _close_process_pipes(self._process, include_stderr=True)
-            self._remove_process_metadata()
-            if self._stderr_drainer is not None:
-                self._stderr_drainer.join(timeout=KILL_WAIT_SECONDS)
-                self._stderr_drainer = None
+            self._discard_exited_process()
             self._restart_count += 1
             self._emit_event("upstream.restart", restart_count=self._restart_count)
         self.state_dir.mkdir(parents=True, exist_ok=True)
         session_environment = self.upstream.resolve_session_environment(self.session_context)
+        self._process_marker = new_marker()
         env = os.environ | self.upstream.resolve_environment(os.environ) | session_environment | {
             "MCP_BROKER_CLIENT_CWD": self.session_context.get("client_cwd", ""),
-            "MCP_BROKER_UPSTREAM_STATE_DIR": str(self.state_dir)
+            "MCP_BROKER_UPSTREAM_STATE_DIR": str(self.state_dir),
+            MARKER_VARIABLE: self._process_marker,
         }
         cwd = self.upstream.working_dir or self.state_dir
         self._emit_event("upstream.start", state="starting")
@@ -318,11 +356,45 @@ class StdioUpstreamProcess:
         stderr = self._process.stderr
         if stderr is None:
             raise StdioUpstreamError(f"upstream stderr closed: {self.upstream.name}")
-        self._stderr_drainer = _start_stderr_drainer(
+        self._stderr_drainer = start_stderr_drainer(
             stderr,
             self.state_dir / "stderr.log",
         )
         self._emit_event("upstream.ready", state="running", pid=self.pid)
+
+    def _discard_exited_process(self) -> None:
+        """End what an exited leader left in its group, then collect it."""
+        with self._teardown_lock:
+            process = self._process
+            if process is None:
+                return
+            collect_exited_child(process, KILL_WAIT_SECONDS)
+            self._close_request_pipes(process)
+            self._process = None
+            self._remove_process_metadata()
+            self._release_stderr(process)
+
+    def _release_stderr(self, process: subprocess.Popen[bytes]) -> None:
+        """Wait a while for the drainer, which owns the pipe and closes it at its end.
+
+        A process outside the session can hold that end off. Closing the pipe from
+        here would then wait for the drainer's blocked read, and never return.
+        """
+        drainer = self._stderr_drainer
+        self._stderr_drainer = None
+        if drainer is None:
+            close_streams(process.stderr)
+            return
+        drainer.join(timeout=KILL_WAIT_SECONDS)
+        if drainer.is_alive():
+            # Only a teardown rewrites the list, and teardowns take turns.
+            earlier = [held for held in self._abandoned_drainers if held.is_alive()]
+            self._abandoned_drainers = [*earlier, drainer]
+            self._emit_event("upstream.stderr_abandoned", **self._abandoned_health())
+
+    def _close_request_pipes(self, process: subprocess.Popen[bytes]) -> None:
+        with self._pipe_lock:
+            close_streams(process.stdin, process.stdout)
 
     def _write_process_metadata(self) -> None:
         if self._runtime_paths is None or self._process is None:
@@ -332,8 +404,9 @@ class StdioUpstreamProcess:
             self._runtime_paths,
             name=self._process_metadata_name,
             pid=pid,
-            process_group_id=os.getpgid(pid),
+            process_group_id=pid,
             broker_pid=os.getpid(),
+            marker=self._process_marker,
         )
 
     def _remove_process_metadata(self) -> None:
@@ -390,7 +463,7 @@ class StdioUpstreamProcess:
             timeout_seconds=timeout_seconds,
             expected_id=request_id,
         )
-        if _response_is_not_initialized(response) and not self._initialized:
+        if response_is_not_initialized(response) and not self._initialized:
             self._initialize_upstream(process, timeout_seconds=timeout_seconds)
             request_id, payload = self._jsonrpc_payload(method, params)
             response = self._roundtrip(
@@ -425,10 +498,10 @@ class StdioUpstreamProcess:
         timeout_seconds: int,
         expected_id: str | int | None = None,
     ) -> dict[str, Any]:
-        self._write_request(process, payload)
+        deadline = self._write_within(process, payload, timeout_seconds)
         return self._read_response(
             process,
-            timeout_seconds=timeout_seconds,
+            timeout_seconds=deadline - time.monotonic(),
             expected_id=expected_id,
         )
 
@@ -453,9 +526,10 @@ class StdioUpstreamProcess:
             expected_id=request_id,
         )
         self._result_from_response(response, request_id)
-        self._write_request(
+        self._write_within(
             process,
             {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            timeout_seconds,
         )
         self._initialized = True
         self._client_capabilities = client_capabilities(enabled=self.upstream.relay_elicitation)
@@ -468,38 +542,57 @@ class StdioUpstreamProcess:
         if response.get("id") != request_id:
             raise StdioUpstreamError(
                 f"upstream response id mismatch: {self.upstream.name}: "
-                f"expected {request_id}, received {_response_identity(response)}"
+                f"expected {request_id}, received {response_identity(response)}"
             )
         error = response.get("error")
         if isinstance(error, dict):
             raise StdioUpstreamError(
-                f"upstream error from {self.upstream.name}: {_format_response_error(error)}"
+                f"upstream error from {self.upstream.name}: {format_response_error(error)}"
             )
         result = response.get("result")
         if not isinstance(result, dict):
             raise StdioUpstreamError(f"upstream response missing result: {self.upstream.name}")
         return result
 
-    def _write_request(self, process: subprocess.Popen[bytes], payload: dict[str, Any]) -> None:
+    def _write_within(
+        self,
+        process: subprocess.Popen[bytes],
+        payload: dict[str, Any],
+        timeout_seconds: int,
+    ) -> float:
+        """Write the payload, and return the deadline it was written under."""
+        deadline = time.monotonic() + timeout_seconds
+        self._write_request(process, payload, deadline=deadline)
+        return deadline
+
+    def _write_request(
+        self,
+        process: subprocess.Popen[bytes],
+        payload: dict[str, Any],
+        *,
+        deadline: float,
+    ) -> None:
         stdin = process.stdin
         if stdin is None:
             raise StdioUpstreamError(f"upstream stdin closed: {self.upstream.name}")
+        line = json.dumps(payload, sort_keys=True).encode() + b"\n"
         try:
-            stdin.write(json.dumps(payload, sort_keys=True).encode() + b"\n")
-            stdin.flush()
-        except BrokenPipeError as exc:
+            send_bytes(stdin, line, deadline=deadline, lock=self._pipe_lock)
+        except TimeoutError as exc:
+            raise StdioUpstreamTimeout(f"upstream timed out: {self.upstream.name}") from exc
+        except (OSError, ValueError) as exc:
             raise StdioUpstreamError(f"upstream stdin closed: {self.upstream.name}") from exc
 
     def _read_response(
         self,
         process: subprocess.Popen[bytes],
         *,
-        timeout_seconds: int,
+        timeout_seconds: float,
         expected_id: str | int | None = None,
     ) -> dict[str, Any]:
         stdout = process.stdout
         if stdout is None:
-            raise StdioUpstreamError(f"upstream stdout closed: {self.upstream.name}")
+            raise self._stdout_closed()
         deadline = time.monotonic() + timeout_seconds
         while True:
             raw = self._read_stdout_line(stdout, deadline=deadline, process=process)
@@ -508,7 +601,7 @@ class StdioUpstreamProcess:
                 raise StdioUpstreamError(
                     f"upstream response must be an object: {self.upstream.name}"
                 )
-            if expected_id is not None and _is_jsonrpc_notification(loaded):
+            if expected_id is not None and is_jsonrpc_notification(loaded):
                 continue
             if "method" in loaded and "id" in loaded:
                 try:
@@ -516,7 +609,7 @@ class StdioUpstreamProcess:
                 except ElicitationRelayError as exc:
                     # The upstream is waiting for this reply. Reset it on failure.
                     raise StdioUpstreamTimeout(str(exc)) from exc
-                self._write_request(process, reply)
+                self._write_request(process, reply, deadline=deadline)
                 continue
             return loaded
 
@@ -529,19 +622,29 @@ class StdioUpstreamProcess:
     ) -> bytes:
         while b"\n" not in self._stdout_buffer:
             remaining = max(0, deadline - time.monotonic())
-            readable, _, _ = select.select([stdout], [], [], remaining)
+            try:
+                readable, _, _ = select.select([stdout], [], [], remaining)
+            except (OSError, ValueError) as exc:
+                raise self._stdout_closed() from exc
             if not readable:
-                if process is not None and process.poll() is not None:
+                if process is not None and child_exited(process):
                     raise StdioUpstreamError(
                         f"upstream exited without response: {self.upstream.name}"
                     )
                 raise StdioUpstreamTimeout(f"upstream timed out: {self.upstream.name}")
-            chunk = os.read(stdout.fileno(), 4096)
+            with self._pipe_lock:
+                try:
+                    chunk = os.read(stdout.fileno(), 4096)
+                except (OSError, ValueError) as exc:
+                    raise self._stdout_closed() from exc
             if not chunk:
                 raise StdioUpstreamError(f"upstream exited without response: {self.upstream.name}")
             self._stdout_buffer += chunk
         raw, self._stdout_buffer = self._stdout_buffer.split(b"\n", 1)
         return raw
+
+    def _stdout_closed(self) -> StdioUpstreamError:
+        return StdioUpstreamError(f"upstream stdout closed: {self.upstream.name}")
 
     def _emit_event(self, event: str, **fields: object) -> None:
         if self._event_logger is None:
@@ -549,127 +652,7 @@ class StdioUpstreamProcess:
         self._event_logger(event, self.upstream.name, fields)
 
 
-def _start_stderr_drainer(stream: IO[bytes], path: Path) -> threading.Thread:
-    def drain() -> None:
-        with path.open("ab") as handle:
-            while chunk := _read_stderr_chunk(stream):
-                handle.write(chunk)
-                handle.flush()
-
-    thread = threading.Thread(target=drain, name=f"mcp-broker-stderr-{path.parent.name}")
-    thread.daemon = True
-    thread.start()
-    return thread
-
-
-def _read_stderr_chunk(stream: IO[bytes] | None) -> bytes:
-    if stream is None:
-        return b""
-    try:
-        return stream.read(4096)
-    except ValueError:
-        return b""
-
-
-def _signal_process_group(process_group_id: int | None, sig: signal.Signals) -> None:
-    if process_group_id is None:
-        return
-    try:
-        os.killpg(process_group_id, sig)
-    except (PermissionError, ProcessLookupError):
-        return
-
-
-def _process_group_id(pid: int) -> int | None:
-    try:
-        return os.getpgid(pid)
-    except ProcessLookupError:
-        return None
-
-
 def _wait_for_process_group_stop(process_group_id: int | None) -> tuple[int, ...]:
     if process_group_id is None:
         return ()
-    deadline = time.monotonic() + PROCESS_GROUP_VERIFY_SECONDS
-    pause = threading.Event()
-    while time.monotonic() < deadline:
-        members = _process_group_members(process_group_id)
-        if not members:
-            return ()
-        pause.wait(timeout=0.01)
-    return _process_group_members(process_group_id)
-
-
-def _response_is_not_initialized(response: dict[str, Any]) -> bool:
-    error = response.get("error")
-    if not isinstance(error, dict):
-        return False
-    if (
-        error.get("code") == -32602
-        and error.get("message") == "Invalid request parameters"
-        and error.get("data") == ""
-    ):
-        return True
-    message = error.get("message")
-    if error.get("code") == -32002:
-        return True
-    if not isinstance(message, str):
-        return False
-    lowered = message.lower()
-    return "not initialized" in lowered or "before initialization was complete" in lowered
-
-
-def _is_jsonrpc_notification(message: dict[str, Any]) -> bool:
-    return "id" not in message and isinstance(message.get("method"), str)
-
-
-def _response_identity(message: dict[str, Any]) -> str:
-    parts = [f"id={message.get('id')!r}"]
-    method = message.get("method")
-    if isinstance(method, str):
-        parts.append(f"method={method!r}")
-    return ", ".join(parts)
-
-
-def _format_response_error(error: dict[str, Any]) -> str:
-    parts: list[str] = []
-    code = error.get("code")
-    if code is not None:
-        parts.append(str(code))
-    message = error.get("message")
-    if message is not None:
-        parts.append(str(message))
-    data = error.get("data")
-    if data is not None:
-        parts.append(f"data={data!r}")
-    if not parts:
-        return repr(error)
-    return " ".join(parts)
-
-
-def _process_group_members(process_group_id: int) -> tuple[int, ...]:
-    result = subprocess.run(
-        ["ps", "-o", "pid=", "-g", str(process_group_id)],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    members: list[int] = []
-    for line in result.stdout.splitlines():
-        stripped = line.strip()
-        if stripped:
-            members.append(int(stripped))
-    return tuple(members)
-
-
-def _close_process_pipes(
-    process: subprocess.Popen[bytes],
-    *,
-    include_stderr: bool,
-) -> None:
-    streams = [process.stdin, process.stdout]
-    if include_stderr:
-        streams.append(process.stderr)
-    for stream in streams:
-        if stream is not None:
-            stream.close()
+    return wait_for_empty_group(process_group_id, PROCESS_GROUP_VERIFY_SECONDS)
