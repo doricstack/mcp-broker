@@ -17,6 +17,7 @@ from typing import IO, Any, Callable, Iterator
 
 from mcp_broker import __version__
 from mcp_broker.config import UpstreamConfig
+from mcp_broker.error_text import bounded_error_text
 from mcp_broker.process_table import child_exited
 from mcp_broker.protocol import SUPPORTED_PROTOCOL_VERSIONS
 from mcp_broker.runtime_reaper import RuntimePaths
@@ -180,7 +181,7 @@ class StdioUpstreamProcess(StdioUpstreamLifecycleMixin):
                 self._reset_after_timeout_locked()
                 raise
             except Exception as exc:
-                self._last_error = str(exc)
+                self._last_error = bounded_error_text(exc)
                 raise
             self._last_error = None
             return result
@@ -215,7 +216,7 @@ class StdioUpstreamProcess(StdioUpstreamLifecycleMixin):
                 self._reset_after_timeout_locked()
                 raise
             except Exception as exc:
-                self._last_error = str(exc)
+                self._last_error = bounded_error_text(exc)
                 raise
             self._last_error = None
             return tools
@@ -257,10 +258,10 @@ class StdioUpstreamProcess(StdioUpstreamLifecycleMixin):
             try:
                 self._start()
             except StdioUpstreamError as exc:
-                self._last_error = str(exc)
+                self._last_error = bounded_error_text(exc)
                 raise
             except Exception as exc:
-                self._last_error = str(exc)
+                self._last_error = bounded_error_text(exc)
                 raise StdioUpstreamError(
                     f"upstream failed to restart: {self.upstream.name}: {exc}"
                 ) from exc

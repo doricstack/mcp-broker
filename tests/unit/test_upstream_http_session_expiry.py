@@ -37,7 +37,8 @@ HANDSHAKE = ["initialize", "notifications/initialized"]
 
 
 def _upstream(url: str) -> UpstreamConfig:
-    return UpstreamConfig(name="remote", command=url, transport="http")
+    # Read-only and stateless: a call to it may be sent again on a new session.
+    return UpstreamConfig(name="remote", command=url, transport="http", tags=("stateless",))
 
 
 def _search(client: HttpUpstreamClient) -> dict[str, Any]:
@@ -181,7 +182,7 @@ def test_a_request_already_given_a_session_is_not_held_by_a_new_handshake() -> N
                 assert handshake.wait_for(1, timeout=WAIT_SECONDS)
                 # Turned away once, the call builds its request again and sends
                 # it while the handshake is still open.
-                server.statuses["tools/call"] = [503]  # server failure: too busy to take it
+                server.statuses["tools/call"] = [429]  # server failure: rate limited, not taken
                 unanswered.release()
                 assert slow.result(timeout=WAIT_SECONDS / 2) == FOUND
             finally:
@@ -192,6 +193,33 @@ def test_a_request_already_given_a_session_is_not_held_by_a_new_handshake() -> N
     # Both times it went out under the session it was given, never without one.
     assert _session_headers(server, "tools/call") == ["session-1", "session-1"]
     assert _session_headers(server, "tools/list") == ["session-1", "session-1", "session-2"]
+
+
+def test_a_session_found_gone_while_another_caller_holds_it_is_still_dropped() -> None:
+    # A write is not sent again after a 404, so it only marks the session gone.
+    # At that moment another caller holds the session lock (to be handed the
+    # session, or to open one); the mark must outlast that, and the failing
+    # write must not wait for it.
+    with HttpUpstreamServer() as server:
+        upstream = UpstreamConfig(
+            name="remote", command=server.url, transport="http", mutating=True
+        )
+        client = HttpUpstreamClient(upstream, environ={})
+        client.list_tools(timeout_seconds=WAIT_SECONDS)
+        with ThreadPoolExecutor(1) as pool:
+            unanswered = server.hold("tools/call")
+            write = pool.submit(client.call_tool, "write", {}, timeout_seconds=WAIT_SECONDS)
+            assert unanswered.wait_for(1, timeout=WAIT_SECONDS)
+            server.statuses["tools/call"] = [404]  # server failure: it forgot the session
+            with client._session_lock:
+                unanswered.release()
+                with pytest.raises(HttpUpstreamError, match="session expired; not sent again"):
+                    write.result(timeout=WAIT_SECONDS)
+
+        assert client.list_tools(timeout_seconds=WAIT_SECONDS)
+
+    assert _methods(server).count("initialize") == 2
+    assert _session_headers(server, "tools/list") == ["session-1", "session-2"]
 
 
 def test_a_caller_waits_no_longer_than_its_own_timeout_for_a_stuck_handshake() -> None:
@@ -307,11 +335,13 @@ def _retrying(url: str, *, attempts: int, backoff_seconds: int) -> UpstreamConfi
     health = HealthPolicy(
         http_retry_attempts=attempts, http_retry_backoff_seconds=backoff_seconds
     )
-    return UpstreamConfig(name="remote", command=url, transport="http", health=health)
+    return UpstreamConfig(
+        name="remote", command=url, transport="http", health=health, tags=("stateless",)
+    )
 
 
 def test_the_allowance_leaves_room_for_every_configured_retry() -> None:
-    with FakeMcpHttpServer(method_statuses={"tools/call": [503, 503, 503, 200]}) as server:
+    with FakeMcpHttpServer(method_statuses={"tools/call": [429, 429, 429, 200]}) as server:
         timeouts: list[float] = []
         now = [0.0]
 
@@ -336,7 +366,7 @@ def test_the_allowance_leaves_room_for_every_configured_retry() -> None:
 def test_a_retry_backoff_is_cut_to_what_the_allowance_has_left() -> None:
     now = [0.0]
     timeouts: list[float] = []
-    with FakeMcpHttpServer(method_statuses={"tools/call": [503, 200]}) as server:
+    with FakeMcpHttpServer(method_statuses={"tools/call": [429, 200]}) as server:
 
         def open_and_spend(request: urllib.request.Request, *, timeout: float) -> object:
             timeouts.append(timeout)

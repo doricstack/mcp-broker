@@ -237,6 +237,14 @@ def test_call_stdio_upstream_runs_auth_repair_and_retries_original(tmp_path: Pat
         ("read", {"path": "x"}, 5),
     ]
     assert harness.auth_repair_events == [("attempt", "local"), ("success", "local")]
+    # The resend is the one request the upstream gets twice, so the log names it.
+    assert harness.events == [
+        (
+            "upstream.retry",
+            "local",
+            {"method": "tools/call", "attempt": 1, "attempts": 1, "reason": "auth_repair"},
+        )
+    ]
 
 
 def test_call_stdio_upstream_returns_repair_result_without_retry_original(tmp_path: Path) -> None:
@@ -271,6 +279,8 @@ def test_call_stdio_upstream_returns_repair_result_without_retry_original(tmp_pa
         ("auth.refresh", {}, 19),
     ]
     assert harness.auth_repair_events == [("attempt", "local"), ("success", "local")]
+    # Nothing was sent again, so no retry is logged.
+    assert harness.events == []
 
 
 def test_call_stdio_upstream_records_failed_auth_repair(tmp_path: Path) -> None:
@@ -300,6 +310,38 @@ def test_call_stdio_upstream_records_failed_auth_repair(tmp_path: Path) -> None:
 
     assert result == _error_result("token expired")
     assert harness.auth_repair_events == [("attempt", "local"), ("failure", "local")]
+    assert [event for event, _name, _fields in harness.events] == ["upstream.retry"]
+
+
+def test_an_auth_repair_resend_goes_out_when_its_log_cannot_be_written(tmp_path: Path) -> None:
+    harness = UpstreamHarness(
+        tmp_path,
+        {
+            "local": _upstream(
+                "local",
+                auth_repair=AuthRepairPolicy(
+                    tool="auth.refresh",
+                    trigger_errors=("expired",),
+                    retry_original=True,
+                ),
+            )
+        },
+    )
+    client = FakeStdioClient(
+        call_results=[
+            _error_result("token expired"),
+            {"content": [{"text": "repair ok"}]},
+            {"content": [{"text": "read ok"}]},
+        ]
+    )
+    harness.stdio_clients_to_create.append(client)
+    harness.event_exception = OSError("log disk full")
+
+    result = harness._call_stdio_upstream("local", "read", {}, 5)
+
+    assert result == {"content": [{"text": "read ok"}]}
+    assert harness.auth_repair_events == [("attempt", "local"), ("success", "local")]
+    assert harness.events == []
 
 
 def test_call_http_upstream_logs_call_and_timeout(tmp_path: Path) -> None:
@@ -322,7 +364,68 @@ def test_call_http_upstream_logs_call_and_timeout(tmp_path: Path) -> None:
         (
             "upstream.timeout",
             "remote",
-            {"method": "tools/call", "tool_name": "search", "timeout_seconds": 23},
+            {
+                "method": "tools/call",
+                "tool_name": "search",
+                "timeout_seconds": 23,
+                "error": "slow",
+            },
+        ),
+    ]
+
+
+def test_call_http_upstream_logs_the_failure_it_raises(tmp_path: Path) -> None:
+    harness = UpstreamHarness(tmp_path, {"remote": _upstream("remote", transport="http")})
+    harness.http_clients_to_create.append(
+        FakeHttpClient(call_exception=HttpUpstreamError("upstream HTTP request failed: remote: status 502"))
+    )
+
+    with pytest.raises(BrokerToolError):
+        harness._call_http_upstream("remote", "search", {}, 23)
+
+    assert harness.events[-1] == (
+        "upstream.error",
+        "remote",
+        {
+            "method": "tools/call",
+            "tool_name": "search",
+            "error": "upstream HTTP request failed: remote: status 502",
+        },
+    )
+
+
+def test_a_long_upstream_error_is_cut_short_in_the_log(tmp_path: Path) -> None:
+    harness = UpstreamHarness(tmp_path, {"remote": _upstream("remote", transport="http")})
+    echoed = "upstream returned error: remote: " + "x" * 5000
+    harness.http_clients_to_create.append(FakeHttpClient(call_exception=HttpUpstreamError(echoed)))
+
+    with pytest.raises(BrokerToolError) as exc:
+        harness._call_http_upstream("remote", "search", {}, 23)
+
+    logged = harness.events[-1][2]["error"]
+    assert isinstance(logged, str)
+    assert logged.startswith(echoed[:500])
+    assert logged.endswith(f"[{len(echoed)} chars]")
+    assert len(logged) < 520
+    # The caller still sees the whole message; only the log is cut.
+    assert exc.value.message == echoed
+
+
+def test_a_failed_http_tools_list_is_logged(tmp_path: Path) -> None:
+    harness = UpstreamHarness(tmp_path, {"remote": _upstream("remote", transport="http")})
+    failure = HttpUpstreamError("upstream HTTP request failed: remote: status 502")
+    harness.http_clients_to_create.append(FakeHttpClient(list_exception=failure))
+
+    with pytest.raises(HttpUpstreamError) as raised:
+        harness._list_upstream("remote", 31)
+
+    assert raised.value is failure
+    assert harness.events == [
+        ("upstream.call", "remote", {"method": "tools/list", "timeout_seconds": 31}),
+        (
+            "upstream.error",
+            "remote",
+            {"method": "tools/list", "error": "upstream HTTP request failed: remote: status 502"},
         ),
     ]
 
@@ -343,7 +446,12 @@ def test_call_http_upstream_maps_http_error_message(tmp_path: Path) -> None:
             "upstream.call",
             "remote",
             {"method": "tools/call", "tool_name": "search", "timeout_seconds": 23},
-        )
+        ),
+        (
+            "upstream.error",
+            "remote",
+            {"method": "tools/call", "tool_name": "search", "error": "bad"},
+        ),
     ]
 
 
@@ -464,7 +572,9 @@ def test_log_http_helpers_write_exact_event_payloads(tmp_path: Path) -> None:
     harness = UpstreamHarness(tmp_path, {"remote": _upstream("remote", transport="http")})
 
     harness._log_http_call("remote", "search", 47)
-    harness._log_http_timeout("remote", "search", 53)
+    harness._log_http_timeout(
+        "remote", "search", 53, HttpUpstreamTimeout("upstream timed out: remote after status 530")
+    )
 
     assert harness.events == [
         (
@@ -475,7 +585,12 @@ def test_log_http_helpers_write_exact_event_payloads(tmp_path: Path) -> None:
         (
             "upstream.timeout",
             "remote",
-            {"method": "tools/call", "tool_name": "search", "timeout_seconds": 53},
+            {
+                "method": "tools/call",
+                "tool_name": "search",
+                "timeout_seconds": 53,
+                "error": "upstream timed out: remote after status 530",
+            },
         ),
     ]
 

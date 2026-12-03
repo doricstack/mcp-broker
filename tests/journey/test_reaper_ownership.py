@@ -4,20 +4,22 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
 import time
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Callable
 
 import pytest
 from tests.support import signal_guard
+from tests.support.upstream_processes import run_environment
 
-from mcp_broker import runtime_reaper
+from mcp_broker import process_marker, runtime_reaper
 
 
 pytestmark = [pytest.mark.journey, pytest.mark.error_simulation]
@@ -136,7 +138,9 @@ def _orphans(directory: Path, marker: str, *plan: str) -> Iterator[tuple[int, li
             if kind == "platform":
                 assert _until(lambda: _is_gone(pid))
             elif not _is_gone(pid):
-                os.kill(pid, signal.SIGKILL)
+                # It can exit between the check and the signal.
+                with suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
         if leader.poll() is None:
             leader.kill()
             leader.wait(timeout=5)
@@ -329,3 +333,140 @@ def test_each_start_of_an_upstream_records_a_new_marker(tmp_path: Path) -> None:
             client.stop()
 
     assert markers[0] != markers[1]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the mid-exec read is a /proc one")
+def test_a_marked_group_whose_member_is_in_exec_is_still_proven() -> None:
+    # A process in the middle of exec shows no environment at all. Two listings
+    # back to back can both land in one, and an orphan group set aside unproven
+    # is never reaped.
+    again = 'exec /bin/sh -c "$0" "$0"'
+    marker = uuid.uuid4().hex
+    env = {**os.environ, MARKER: marker}
+    member = subprocess.Popen(["/bin/sh", "-c", again, again], start_new_session=True, env=env)
+    try:
+        # Counted, not timed: each listing runs ps, which a loaded host slows.
+        asked = unproven = 0
+        deadline = time.monotonic() + 30
+        while asked < 100 and time.monotonic() < deadline:
+            asked += 1
+            proven = runtime_reaper._proven_members(member.pid, marker)
+            unproven += proven is None
+            if proven is not None:
+                assert proven == (member.pid,)
+
+        assert asked == 100
+        assert unproven == 0
+        assert member.poll() is None
+    finally:
+        member.kill()
+        member.wait(timeout=5)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the mid-exec read is a /proc one")
+def test_a_group_whose_member_shows_another_mark_is_refused_after_two_listings() -> None:
+    member = subprocess.Popen(
+        [sys.executable, "-c", SLEEP],
+        start_new_session=True,
+        env={**os.environ, MARKER: "another-mark"},
+    )
+    try:
+        # Its program runs once the environment shows; give it the time to start.
+        shown_at = time.monotonic() + 5
+        while time.monotonic() < shown_at:
+            if process_marker.shows_marker(member.pid, "another-mark") is True:
+                break
+            time.sleep(0.01)
+        else:
+            pytest.fail("member did not show its marker")
+        listings = []
+
+        def list_members(group_id: int, timeout: float) -> tuple[int, ...]:
+            members = runtime_reaper.live_members(group_id, timeout)
+            assert members == (member.pid,)
+            listings.append(members)
+            return members
+
+        assert runtime_reaper._proven_members(
+            member.pid, uuid.uuid4().hex, list_members=list_members
+        ) is None
+        assert listings == [(member.pid,), (member.pid,)]
+        assert member.poll() is None
+    finally:
+        member.kill()
+        member.wait(timeout=5)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the torn read is a /proc one")
+@pytest.mark.parametrize("shell", ["/bin/sh", "bash"])
+def test_a_member_replacing_its_program_never_shows_part_of_its_environment(shell: str) -> None:
+    # A shell that replaces itself with itself, with over two pages of
+    # environment. No read may show part of a field: a variable the test set is
+    # shown whole or not at all. The shell may add fields such as SHLVL and PWD,
+    # reorder them, and while bash imports its environment it writes a NUL over
+    # each `=` for a moment, so a read then shows name and value apart. Neither
+    # can make a marker match that the process does not carry.
+    shell_path = shutil.which(shell)
+    if shell_path is None:
+        pytest.skip(f"needs {shell}")
+    again = 'if [ "$2" = wait ]; then read -r ready; fi\nexec "$1" -c "$0" "$0" "$1"'
+    # dash exports in the order of its 39-bucket name hash, which puts
+    # MORE_THAN_TWO_PAGES (bucket 11) ahead of every other variable here; EARLY
+    # (bucket 3) puts a short whole field ahead of it.
+    env = run_environment(
+        EARLY="1",
+        POSIXLY_CORRECT="1",
+        PWD=os.getcwd(),
+        MORE_THAN_TWO_PAGES="x" * 10_000,
+        **{MARKER: "mark-kept"},
+    )
+    member = subprocess.Popen(
+        [shell_path, "-c", again, again, shell_path, "wait"],
+        start_new_session=True,
+        stdin=subprocess.PIPE,
+        env=env,
+    )
+    try:
+        expected = {
+            f"MORE_THAN_TWO_PAGES={env['MORE_THAN_TWO_PAGES']}".encode(),
+            f"{MARKER}={env[MARKER]}".encode(),
+        }
+        # Popen returns once exec is past its point of no return, which can be
+        # before the new environment is in place.
+        started_by = time.monotonic() + 5
+        while not expected.issubset(process_marker._linux_start_environment(member.pid)):
+            assert time.monotonic() < started_by, "the shell never showed its environment"
+            time.sleep(0.01)
+        assert member.stdin is not None
+        member.stdin.write(b"ready\n")
+        member.stdin.close()
+        large = f"MORE_THAN_TWO_PAGES={env['MORE_THAN_TWO_PAGES']}".encode()
+        names = {field.partition(b"=")[0] + b"=" for field in expected}
+        shown = 0
+        marked = 0
+        deadline = time.monotonic() + 30
+        while shown < 1000 and time.monotonic() < deadline:
+            environment = process_marker._linux_start_environment(member.pid)
+            # Nothing at all is what a process in the middle of exec shows.
+            if environment in ([], [b""]):
+                continue
+            for field in environment:
+                if any(field.startswith(name) for name in names):
+                    assert field in expected
+            # Unless bash is part way through parting names from values, the
+            # answer is the whole environment, so both fields are in it.
+            if all(b"=" in field for field in environment if field):
+                assert expected.issubset(environment)
+                # A read torn at 8192 bytes must hold a whole field to show:
+                # with the large one first it holds none, comes back empty and
+                # is skipped above as an exec, so the test could not see it.
+                assert environment.index(large) > 0, "the large field came first"
+                marked += 1
+            shown += 1
+
+        assert shown == 1000
+        assert marked > 0
+        assert member.poll() is None
+    finally:
+        member.kill()
+        member.wait(timeout=5)

@@ -69,6 +69,20 @@ value. A record without a marker never signals. When a member shows another valu
 none, or an environment that cannot be read, the group is left running and its
 record moves to `run/upstreams/<name>.unproven-<pid>.json`, so the next start of
 the upstream does not write over it. Each reap reports it until the group is gone.
+
+Once proven, members are signaled one at a time, never as a group: a process that
+joined the group after the listing is not reached. Each member is read again just
+before its signal, and on Linux it is held by a `pidfd` from before that read, so
+a number that came to name another process gets nothing. macOS has no `pidfd`,
+and there the gap between that read and the signal stays open; Linux falls back
+to the number only on a kernel without `pidfd`, never when a descriptor is
+refused. After the kill the group is listed and proven again: a marked child that
+a member forked in between is killed in the next round. A member is known by its
+number and start time, so a child given a dead member's number is not mistaken for it;
+a member whose start time cannot be read is never counted as signaled. A member that cannot be
+signaled, a late member that cannot be proven, or a group still gaining members
+after three rounds keeps the record, set aside as above, for the next reap. A
+member that has exited but is not yet collected counts as ended.
 macOS does not let any process read the environment of an Apple platform binary,
 such as `/bin/sh` or `/usr/bin/git`, so a group holding one is always left.
 
@@ -82,10 +96,19 @@ Broker daemon structured logs are newline-delimited JSON at
 `logs/broker.jsonl`. Each record includes `ts`, `level`, `event`, and `pid`.
 Daemon events cover lifecycle start/stop, handled socket requests, and upstream
 events: `upstream.start`, `upstream.ready`, `upstream.call`,
-`upstream.timeout`, `upstream.stop`, `upstream.kill`, `upstream.restart`,
-`upstream.backoff`, and `upstream.disabled`. Upstream events include the
-`upstream` name and event-specific fields such as `method`, `tool_name`,
-`timeout_seconds`, `state`, `signal`, and `restart_count`.
+`upstream.retry`, `upstream.error`, `upstream.timeout`, `upstream.stop`,
+`upstream.kill`, `upstream.restart`, `upstream.backoff`, and
+`upstream.disabled`. Upstream events include the `upstream` name and
+event-specific fields such as `method`, `tool_name`, `timeout_seconds`,
+`status`, `attempt`, `attempts`, `reason`, `error`, `state`, `signal`, and
+`restart_count`. `upstream.retry` is written for each HTTP request sent again,
+including the one resend after the upstream reports the session expired, which
+carries `status` 404 and `reason` `session_expired`. It is also written when a
+stdio upstream's auth repair sends the original `tools/call` again, with
+`reason` `auth_repair` and no `status`. `upstream.error` is
+written for an HTTP `tools/call` or `tools/list` that failed. Every upstream
+error text the broker logs or keeps as `last_error` in its status is cut to its
+first 500 characters, followed by its full length.
 
 Log values are redacted before write for env maps, tokens, credentials, access
 IDs, URLs, and filesystem paths.

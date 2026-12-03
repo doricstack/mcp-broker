@@ -4,9 +4,66 @@ All notable public changes will be recorded here.
 
 ## Unreleased
 
+- Orphan cleanup rejects unterminated Linux marker fields and ambiguous macOS
+  argument layouts. The first process listing keeps its 5 seconds and each
+  later one is bounded by the remaining proof time. A Linux read taken while
+  bash briefly has a NUL over each `=` is read again instead of counting as a
+  refusal.
+- Orphan cleanup signals each proven member on its own instead of the whole
+  group, so a process that joined after the proof is not reached. On Linux each
+  member is held by a pidfd from before its last read, so a reused number is
+  not reached either. The group is listed again after the kill, and a marked
+  child forked meanwhile is killed too, even one given a dead member's number,
+  since members are known by number and start time; a group still gaining members after
+  three rounds keeps its record. A member that has exited but is not collected
+  counts as ended. A pidfd refused for a descriptor limit is no longer replaced
+  by a signal by number, and a number of 0 or below is never signaled.
+- A remote upstream behind a Cloudflare tunnel rides out a short outage at its
+  origin for every request that is safe to send twice: the handshake,
+  `tools/list`, and a tool call to an upstream that is not `mutating` and is
+  tagged `stateless`, which is retried after a 502, a 503 or a 530. A tool
+  call to any other upstream is sent again only after a 429: not after a 530,
+  whatever its body says, since an origin can send the tunnel's status and its
+  very body after it acted, so the body is never read; and no longer after a
+  503, which a worker timeout can send while the tool runs on. Retries happen only when the upstream's
+  `health.http_retry_attempts` is above 0. The status is read from the HTTP
+  answer itself, not from the error text.
+- Each HTTP request sent again is logged as `upstream.retry` with its status
+  and attempt, the resend after an expired session included. A failed HTTP
+  `tools/call` or `tools/list` is logged as `upstream.error`; before, only the
+  attempt was logged. For an HTTP upstream the log and `last_error` keep the
+  broker's own words; the upstream's error message, which can echo a token or
+  an argument, goes to the caller only. Error text in the log and in
+  `last_error` is cut to 500 characters, for stdio upstreams too. A log that
+  cannot be written no longer stops a retry. The caller of a call that times
+  out while an expired session is reopened is told so. A retry that runs out of time
+  names the status it was retrying, and a retry is logged once its resend
+  has been written to a connected socket, so one the time ran out for, or
+  whose connection was refused or timed out, is not on record. A refused
+  redirect is logged as "redirect refused", without the target it named,
+  also when urllib cannot parse that target, and its answer is closed at once.
+  A header value the request library cannot write is reported by its error
+  kind, never its value, and no longer as a refused redirect. A 530 body is never read, so one that
+  is cut off or slow to arrive no longer escapes as an internal error.
+- An HTTP connection that closes before the status line, is refused, reset,
+  broken, cut short or not HTTP at all, is an upstream error that counts as a
+  lost connection, not an internal one. It is sent again like a 502: always for the handshake and
+  `tools/list`, and for a tool call only to a `stateless` upstream that is not
+  `mutating`. A timeout while an expired session is reopened names status
+  404. A governance bundle fetch whose answer is cut short or not HTTP is a
+  pull error, not an internal one.
+- The resend of a tool call after an auth repair is logged as `upstream.retry`
+  with reason `auth_repair`, and the error text of `upstream.stop_error`,
+  `upstream.reap_error` and the daemon's own error events is cut the same way.
+- An HTTP upstream that answers 200 with something other than JSON, such as a
+  sign-in page, is reported as `upstream response is not JSON` instead of an
+  internal parse error.
 - An HTTP upstream that restarts no longer stays broken until the broker does.
   When a request carrying a session id is answered with 404, the broker opens a
   new session and sends the request once more; a second refusal is reported.
+  A tool call to a `mutating` or untagged upstream is not sent again after the
+  404: the session is dropped and the caller's next call opens a new one,
+  also when another caller held the session at that moment.
   Callers share one handshake, and each waits for it no longer than its own
   timeout. During shutdown a call is refused instead of opening a new HTTP
   client.

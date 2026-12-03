@@ -10,6 +10,8 @@ Mark write-capable upstreams with `mutating: true`.
 
 Profiles must opt in through `allow_mutating_upstreams`. This prevents a write-capable upstream from appearing in a chat-facing profile by accident.
 
+`mutating: false` is the default, so it says nothing about whether a call is safe to send twice. An HTTP upstream's tool call is sent again after a bad gateway (502), a service unavailable (503), a tunnel's 530, a connection lost before the whole answer came, or a 404 that means its session expired (sent once more on a new session), only when the upstream is not `mutating` and is also tagged `stateless`; add that tag only when every tool it serves reads and keeps no state. See the retry rules in `docs/protocol.md`.
+
 Recommended pattern:
 
 ```yaml

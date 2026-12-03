@@ -12,6 +12,7 @@ from mcp_broker.daemon_helpers import (
     per_call_health_snapshot as _per_call_health_snapshot,
     per_session_health_snapshot as _per_session_health_snapshot,
 )
+from mcp_broker.error_text import bounded_error_text
 from mcp_broker.upstream_stdio import StdioUpstreamError
 
 if TYPE_CHECKING:
@@ -136,9 +137,9 @@ class BrokerDaemonHealthMixin:
             self._write_upstream_event(
                 "upstream.backoff",
                 upstream_name,
-                {"state": "backoff", "error": str(exc)},
+                {"state": "backoff", "error": bounded_error_text(exc)},
             )
-            return snapshot | {"state": "backoff", "last_error": str(exc)}
+            return snapshot | {"state": "backoff", "last_error": bounded_error_text(exc)}
         return client.health_snapshot()
 
     def _record_auth_repair_attempt(self, upstream_name: str) -> None:

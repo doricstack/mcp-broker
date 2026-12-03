@@ -90,7 +90,7 @@ Core differentiators:
 - Profile-scoped exposure: each MCP client gets a configured view of upstreams instead of every tool by default.
 - Mutating-tool gates: mutating upstreams stay hidden until a profile allowlist grants access.
 - Lifecycle ownership: shared and per-session upstreams are started, watched, stopped, and reaped by the broker. A daemon start reaps what an earlier daemon left behind, a shutdown (SIGTERM included) stops upstreams together, and an upstream with a request in flight is never stopped as idle.
-- HTTP sessions: an upstream that forgot a session is reopened and the request sent once more. A `tools/call` is retried only on 429 or 503.
+- HTTP sessions: an upstream that forgot a session is reopened and the request sent once more, except a `tools/call` that may act (a `mutating` or untagged upstream). A `tools/call` is retried only on 429, or also on 502, 503, 530 or a lost connection for an upstream that is not mutating and is tagged `stateless`.
 - Client parity checks: rendered profiles can be validated through the same compact broker facade before config is applied.
 
 ## Who this is for

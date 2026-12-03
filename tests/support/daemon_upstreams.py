@@ -166,7 +166,9 @@ class FakeHttpClient:
         call_result: dict[str, object] | None = None,
         call_exception: Exception | None = None,
         list_result: list[dict[str, object]] | None = None,
+        list_exception: Exception | None = None,
     ) -> None:
+        self.list_exception = list_exception
         self.call_result: dict[str, object] = (
             {"content": []} if call_result is None else call_result
         )
@@ -189,6 +191,8 @@ class FakeHttpClient:
 
     def list_tools(self, *, timeout_seconds: int) -> list[dict[str, object]]:
         self.lists.append(timeout_seconds)
+        if self.list_exception is not None:
+            raise self.list_exception
         return self.list_result
 
     def health_snapshot(self) -> dict[str, object]:
