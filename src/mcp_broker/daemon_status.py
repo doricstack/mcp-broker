@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from mcp_broker.config_identity import default_identity_status_payload
 from mcp_broker.break_glass import BreakGlassStore
+from mcp_broker.error_text import bounded_error_text
 from mcp_broker.daemon_helpers import (
     redact_log_field as _redact_log_field,
     utc_timestamp as _utc_timestamp,
@@ -81,7 +82,7 @@ class BrokerDaemonStatusMixin:
         try:
             self._write_request_log(request_id, method, response)
         except Exception as exc:
-            self._write_log("request.log_failed", level="error", error=str(exc))
+            self._write_log("request.log_failed", level="error", error=bounded_error_text(exc))
 
     def _write_log(self, event: str, *, level: str | None = None, **fields: object) -> None:
         record = {

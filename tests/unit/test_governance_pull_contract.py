@@ -1,7 +1,10 @@
+import http.client
 import json
 from pathlib import Path
 import runpy
+import socketserver
 import sys
+import threading
 from types import SimpleNamespace
 from typing import Any
 
@@ -217,6 +220,51 @@ def test_pull_reports_localhost_fetch_errors(
             auth_ref=AUTH_REF,
             auth_present=True,
         )
+
+
+class _BrokenAnswer(socketserver.StreamRequestHandler):
+    # What the server writes, then it closes the connection.
+    reply = b""
+
+    def handle(self) -> None:
+        while self.rfile.readline() not in (b"\r\n", b"\n", b""):
+            pass
+        self.wfile.write(self.reply)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        # A body that stops 95 bytes short of its stated length.
+        b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort",
+        # A status line that is not HTTP.
+        b"NOT-HTTP\r\n\r\n",
+    ],
+    ids=["cut-short", "garbage"],
+)
+def test_a_localhost_fetch_whose_answer_breaks_is_a_pull_error(
+    tmp_path: Path, reply: bytes
+) -> None:
+    from mcp_broker import governance_pull
+
+    handler = type("Handler", (_BrokenAnswer,), {"reply": reply})
+    with socketserver.TCPServer(("127.0.0.1", 0), handler) as server:
+        thread = threading.Thread(target=server.handle_request)
+        thread.start()
+        try:
+            with pytest.raises(
+                governance_pull.GovernancePullError, match="governance fetch failed"
+            ) as raised:
+                governance_pull._fetch_localhost_url(
+                    source_url=f"http://127.0.0.1:{server.server_address[1]}/bundle.json",
+                    state_dir=tmp_path / "state",
+                    timeout_seconds=5,
+                )
+        finally:
+            thread.join(timeout=5)
+
+    assert isinstance(raised.value.__cause__, http.client.HTTPException)
+    assert list((tmp_path / "state" / "governance-pull" / "tmp").iterdir()) == []
 
 
 def test_pull_rejects_bundle_digest_mismatch(tmp_path: Path) -> None:

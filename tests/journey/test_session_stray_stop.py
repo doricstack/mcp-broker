@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Callable
 
@@ -66,7 +67,9 @@ def _child_of(marker: Path) -> int:
 
 def _kill_leftover(pid: int) -> None:
     if pid and not _is_gone(pid):
-        os.kill(pid, signal.SIGKILL)
+        # It can exit between the check and the signal.
+        with suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
 
 
 def _upstream(marker: Path) -> UpstreamConfig:

@@ -423,7 +423,8 @@ def test_http_upstream_call_records_error_health() -> None:
             client.call_tool("search_repositories", {}, timeout_seconds=2)
 
     assert client.health_snapshot()["state"] == "reachable"
-    assert client.health_snapshot()["last_error"] == "upstream returned error: remote-repo: bad call"
+    # The upstream's own words go to the caller, not into the snapshot.
+    assert client.health_snapshot()["last_error"] == "upstream returned error: remote-repo"
 
 def test_http_upstream_rejects_notification_error_response() -> None:
     from mcp_broker.config import UpstreamConfig

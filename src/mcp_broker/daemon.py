@@ -23,6 +23,7 @@ from mcp_broker.daemon_helpers import (
     utc_timestamp as _utc_timestamp,
 )
 from mcp_broker.daemon_errors import BrokerDaemonError, BrokerRequestTooLarge
+from mcp_broker.error_text import bounded_error_text
 from mcp_broker.daemon_health import BrokerDaemonHealthMixin
 from mcp_broker.daemon_provenance import git_sha as _git_sha_impl
 from mcp_broker.daemon_provenance import source_provenance as _source_provenance_impl
@@ -178,7 +179,7 @@ class BrokerDaemon(
         try:
             report = RuntimeReaper(self._paths).reap()
         except Exception as exc:
-            self._write_log("daemon.reap_error", error=str(exc))
+            self._write_log("daemon.reap_error", error=bounded_error_text(exc))
             return
         found = asdict(report)
         if any(found.values()):
@@ -321,7 +322,7 @@ class BrokerDaemon(
         except RuntimeError as exc:
             # No thread will own this connection, so close it and keep serving.
             connection.close()
-            self._write_log("connection.rejected", error=str(exc))
+            self._write_log("connection.rejected", error=bounded_error_text(exc))
 
     def _handle_connection_with_context(self, connection: socket.socket) -> None:
         with connection:
@@ -450,7 +451,7 @@ class BrokerDaemon(
         )
 
     def _create_http_upstream_client(self, upstream: UpstreamConfig) -> HttpUpstreamClientProtocol:
-        return HttpUpstreamClient(upstream)
+        return HttpUpstreamClient(upstream, event_logger=self._write_upstream_event)
 
     def _wake_server(self) -> None:
         # Without a server of our own, whoever answers that path is another broker.
@@ -540,7 +541,7 @@ class BrokerDaemon(
             self._shutdown_upstreams()
         except Exception as exc:
             # The daemon is stopping either way, so the log is where this goes.
-            self._write_log("daemon.cleanup_error", error=str(exc))
+            self._write_log("daemon.cleanup_error", error=bounded_error_text(exc))
 
     def _record_stopped(self) -> None:
         if not self._stop_logged:

@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+from functools import partial
 import json
 import os
 from pathlib import Path
 import signal
 import subprocess
 import sys
+import time
 from typing import Any, Callable, Iterator, Sequence
 
-from mcp_broker.process_marker import carries_marker
+from mcp_broker.process_marker import shows_marker
 from mcp_broker.process_table import process_exists as _process_exists
-from mcp_broker.process_table import live_members, run_ps, session_strays, signal_group
+from mcp_broker.process_table import LISTING_TIMEOUT_SECONDS
+from mcp_broker.process_table import live_members, run_ps, session_strays, signal_if_proven
 
 
 OWNER = "mcp-broker"
@@ -30,6 +33,13 @@ _PS_TIMEOUT_SECONDS = 5
 
 # A member that exits mid-check shows nothing; a second listing drops it.
 _PROOF_LISTINGS = 2
+# How long a member that shows no environment, as one in exec does, is
+# waited for before its group is called unproven.
+_EXEC_WAIT_SECONDS = 0.5
+# The first listing has all of ps's time (LISTING_TIMEOUT_SECONDS); the wait
+# for an exec starts once it answers.
+# Kill-and-list rounds for a group that gains members while it is killed.
+_KILL_ROUNDS = 3
 
 
 @dataclass(frozen=True)
@@ -86,9 +96,11 @@ class RuntimeReaper:
         paths: RuntimePaths,
         *,
         read_metadata: MetadataReader | None = None,
+        kill_members: Callable[[tuple[int, ...], str], bool] | None = None,
     ) -> None:
         self.paths = paths
         self._read_metadata = read_metadata or _read_metadata
+        self._kill_members = kill_members or _kill_members
 
     def reap(self) -> ReapReport:
         self.paths.ensure()
@@ -135,7 +147,13 @@ class RuntimeReaper:
                     continue
                 # An empty group has nothing to signal; its record is judged below.
                 if members:
-                    _kill_members(process_group_id, members)
+                    if not _end_proven_group(
+                        process_group_id, members, marker, kill=self._kill_members
+                    ):
+                        # A member still runs: the next reap finishes the job.
+                        _set_aside(metadata_path, pid)
+                        unproven_orphans.append(name)
+                        continue
                     metadata_path.unlink(missing_ok=True)
                     killed_orphans.append(name)
                     continue
@@ -445,24 +463,104 @@ def _process_group_exists(process_group_id: int) -> bool:
     return True
 
 
-def _proven_members(process_group_id: int, marker: str) -> tuple[int, ...] | None:
-    """The group's live members once every one shows the mark, otherwise None."""
-    for _ in range(_PROOF_LISTINGS):
-        members = live_members(process_group_id)
+def _proven_members(
+    process_group_id: int,
+    marker: str,
+    *,
+    list_members: Callable[[int, float], tuple[int, ...] | None] = live_members,
+    shows: Callable[[int, str], bool | None] = shows_marker,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> tuple[int, ...] | None:
+    """The group's live members once every one shows the mark, otherwise None.
+
+    A member that shows another environment refuses the listing, and a second
+    refusal is final. One that shows none may be in the middle of exec, so the
+    group is listed again until the wait runs out.
+    """
+    deadline: float | None = None
+    refusals = 0
+    while True:
+        if deadline is None:
+            timeout = LISTING_TIMEOUT_SECONDS
+        else:
+            timeout = deadline - clock()
+            if timeout <= 0:
+                return None
+        members = list_members(process_group_id, timeout)
+        if deadline is None:
+            deadline = clock() + _EXEC_WAIT_SECONDS
         if members is None:
             return None
-        if all(carries_marker(pid, marker) for pid in members):
+        shown = [shows(pid, marker) for pid in members]
+        if all(answer is True for answer in shown):
             return members
-    return None
+        if False in shown:
+            refusals += 1
+            if refusals >= _PROOF_LISTINGS:
+                return None
+            continue
+        # Long enough not to spawn ps by the hundred, short against an exec.
+        remaining = deadline - clock()  # set by the first listing
+        if remaining > 0:
+            sleep(min(0.01, remaining))
 
 
-def _kill_members(process_group_id: int, proven: tuple[int, ...]) -> None:
-    """SIGKILL the group, and only those strays whose mark was read."""
+def _end_proven_group(
+    process_group_id: int,
+    members: tuple[int, ...],
+    marker: str,
+    *,
+    kill: Callable[[tuple[int, ...], str], bool],
+    prove: Callable[[int, str], tuple[int, ...] | None] = _proven_members,
+    identity: Callable[[int], str | None] = process_start_time,
+    rounds: int = _KILL_ROUNDS,
+) -> bool:
+    """Kill the proven members, then any the group proves to have gained meanwhile.
 
-    def proven_strays(session_id: int) -> tuple[int, ...]:
-        return tuple(pid for pid in session_strays(session_id) if pid in proven)
+    A member may fork between its proof and its signal, and the child, marked as
+    it is, would outlive the record that names its group. True once a listing
+    after the kill shows only members already signaled. A member is known by its
+    number and its start time, so a child given a dead member's number is new.
+    A member whose start time cannot be read is never counted as signaled.
+    """
+    signaled: set[tuple[int, str]] = set()
+    for _ in range(rounds):
+        known = [(pid, identity(pid)) for pid in members]
+        fresh = [member for member in known if member not in signaled]
+        if not fresh:
+            return True
+        if not kill(tuple(pid for pid, _ in fresh), marker):
+            return False
+        signaled.update((pid, start) for pid, start in fresh if start is not None)
+        listed = prove(process_group_id, marker)
+        if listed is None:
+            return False
+        members = listed
+    return all(_signaled_already(pid, identity(pid), signaled) for pid in members)
 
-    signal_group(process_group_id, signal.SIGKILL, strays=proven_strays)
+
+def _signaled_already(pid: int, start: str | None, signaled: set[tuple[int, str]]) -> bool:
+    return start is not None and (pid, start) in signaled
+
+
+def _kill_members(
+    proven: tuple[int, ...],
+    marker: str,
+    *,
+    shows: Callable[[int, str], bool | None] = shows_marker,
+) -> bool:
+    """SIGKILL each proven member, and nothing else. True once every one has ended.
+
+    A group signal would also reach a member that joined after the listing,
+    unread. Each number is held and read again before its signal, so one that
+    came to name another process meanwhile is left alone.
+    """
+    ended = True
+    for pid in proven:
+        if not signal_if_proven(pid, signal.SIGKILL, partial(shows, pid, marker)):
+            ended = False
+    return ended
 
 
 if __name__ == "__main__":

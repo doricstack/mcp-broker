@@ -519,9 +519,10 @@ def test_daemon_tools_list_and_call_route_http_upstreams(
     from mcp_broker.config import BrokerConfig, BrokerSettings, RuntimeConfig, UpstreamConfig
 
     class FakeHttpUpstream:
-        def __init__(self, upstream, *, environ=None):
+        def __init__(self, upstream, *, environ=None, event_logger=None):
             self.upstream = upstream
             self.environ = environ
+            self.event_logger = event_logger
             self.calls = []
 
         def list_tools(self, *, timeout_seconds):

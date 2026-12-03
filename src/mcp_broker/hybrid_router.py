@@ -7,14 +7,13 @@ from dataclasses import dataclass
 from typing import Any, Mapping, Protocol
 
 from mcp_broker.broker import BrokerCore, BrokerToolError, ToolCaller
-from mcp_broker.config import BrokerSettings, UpstreamConfig
+from mcp_broker.config import STATELESS_TAG, BrokerSettings, UpstreamConfig
 from mcp_broker.profiles import ToolExposureProfile
 from mcp_broker.quota_policy import QuotaPolicyError, decide_quota
 from mcp_broker.shared_runtime_policy import LOCAL_EDGE_BOUNDARY, SHARED_WORKER_BOUNDARY
 
 
 HYBRID_ROUTER_SCHEMA_VERSION = 1
-STATELESS_TAG = "stateless"
 SHARED_WORKER_TAGS = frozenset({"shared-worker", "shared_worker"})
 
 

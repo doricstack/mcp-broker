@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -11,8 +12,22 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+from tests.support.signal_guard import MARKER_NAME
+
 from mcp_broker.process_marker import MARKER_VARIABLE
 from mcp_broker.process_table import wait_for_exit
+
+# What a child whose environment a test reads may inherit: the run's marker,
+# which lets the signal guard end it, and PATH. A failed comparison prints the
+# whole environment, and the session's credentials must not be in it.
+_INHERITED = (MARKER_NAME, "PATH")
+
+
+def run_environment(**variables: str) -> dict[str, str]:
+    """The environment for a child whose environment a test will read."""
+    env = {name: os.environ[name] for name in _INHERITED if name in os.environ}
+    env.update(variables)
+    return env
 
 
 _SLEEP = "import time; time.sleep(30)"
@@ -82,11 +97,24 @@ def running_leader() -> Iterator[subprocess.Popen[bytes]]:
 
 
 @contextmanager
-def marked_leader(marker: str) -> Iterator[subprocess.Popen[bytes]]:
-    """A running session leader started with an upstream's marker."""
-    env = {**os.environ, MARKER_VARIABLE: marker}
-    process = _spawn(_SLEEP, leads_session=True, env=env)
+def marked_leader(
+    marker: str, ahead: dict[str, str] | None = None
+) -> Iterator[subprocess.Popen[bytes]]:
+    """A running session leader started with an upstream's marker.
+
+    The marker is the last variable of its environment, after those in `ahead`.
+    Yielded once its program runs: the kernel shows no environment for a process
+    still in the exec that started it.
+    """
+    env = run_environment(**(ahead or {}))
+    env[MARKER_VARIABLE] = marker
+    process = _spawn(f"print('running', flush=True); {_SLEEP}", leads_session=True, env=env)
     try:
+        assert process.stdout is not None
+        # A child that stalls before it prints fails the test instead of hanging it.
+        ready, _, _ = select.select([process.stdout], [], [], 10)
+        assert ready, "the marked leader did not start within 10 s"
+        assert process.stdout.readline() == b"running\n"
         yield process
     finally:
         _end(process)

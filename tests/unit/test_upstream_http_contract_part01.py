@@ -1,6 +1,9 @@
 from __future__ import annotations
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import socket
+import ssl
+import struct
 import threading
 import time
 from typing import Any, cast
@@ -24,8 +27,30 @@ class FakeMcpHttpServer:
         call_body_pause_seconds: float = 0.0,
         call_body_missing_bytes: int = 0,
         call_body_sized: bool = True,
+        error_body: bytes = b"auth failed",
+        error_body_cut: bool = False,
+        error_body_pause_seconds: float = 0.0,
+        call_connection: str = "answer",
+        method_connections: dict[str, list[str]] | None = None,
+        tls_context: ssl.SSLContext | None = None,
     ) -> None:
         self.status = status
+        # What a non-200 answer carries, such as the body a tunnel sends with 530.
+        self.error_body = error_body
+        # A chunked error body whose connection closes partway through a chunk.
+        self.error_body_cut = error_body_cut
+        # The error body's second half follows this pause; the first half is
+        # out once error_body_started is set.
+        self.error_body_pause_seconds = error_body_pause_seconds
+        self.error_body_started = threading.Event()
+        # What a tools/call connection gets: "answer"; "drop", closed before any
+        # status line; or "reset", half the body and then a TCP reset.
+        self.call_connection = call_connection
+        # Per method, what each of its next connections gets, in order: "drop",
+        # "reset" or "garbage" (a status line that is not HTTP); then answers.
+        self.method_connections = {
+            method: list(kinds) for method, kinds in (method_connections or {}).items()
+        }
         self.redirect_to = redirect_to
         self.issues_sessions = issues_sessions
         self.call_session_id = call_session_id
@@ -50,18 +75,27 @@ class FakeMcpHttpServer:
         self.list_response_id = list_response_id
         self.records: list[dict[str, Any]] = []
         self._server = _FakeThreadingHttpServer(("127.0.0.1", 0), self._handler())
+        # A server context answers over TLS on the same loopback port.
+        self._scheme = "http"
+        if tls_context is not None:
+            self._server.socket = tls_context.wrap_socket(self._server.socket, server_side=True)
+            self._scheme = "https"
         self._thread = threading.Thread(target=self._server.serve_forever)
         self._thread.daemon = True
 
     @property
     def url(self) -> str:
-        return f"http://127.0.0.1:{self._server.server_port}/mcp"
+        return f"{self._scheme}://127.0.0.1:{self._server.server_port}/mcp"
 
     def __enter__(self) -> "FakeMcpHttpServer":
         self._thread.start()
         return self
 
     def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Stop answering and close the port, so a later connect is refused."""
         self._server.shutdown()
         self._thread.join(timeout=2)
         self._server.server_close()
@@ -94,14 +128,37 @@ class FakeMcpHttpServer:
                         "headers": dict(self.headers),
                     }
                 )
+                connections = owner.method_connections.get(str(payload.get("method")), [])
+                connection = connections.pop(0) if connections else "ok"
+                if connection != "ok":
+                    self._fail_connection(connection, payload.get("id", 0))
+                    return
                 method_statuses = owner.method_statuses.get(str(payload.get("method")), [])
                 status = method_statuses.pop(0) if method_statuses else owner.status
                 if status != 200:
-                    body = b"auth failed"
+                    body = owner.error_body
                     self.send_response(status)
+                    if owner.error_body_cut:
+                        self.send_header("Transfer-Encoding", "chunked")
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        self.wfile.write(b"%x\r\n" % (len(body) + 100) + body)
+                        return
                     self.send_header("Content-Length", str(len(body)))
                     self.send_header("Connection", "close")
                     self.end_headers()
+                    if owner.error_body_pause_seconds:
+                        half = len(body) // 2
+                        try:
+                            # Set first, so a client holding the first half sees it.
+                            owner.error_body_started.set()
+                            self.wfile.write(body[:half])
+                            time.sleep(owner.error_body_pause_seconds)
+                            self.wfile.write(body[half:])
+                        except (BrokenPipeError, ConnectionResetError):
+                            # The client stopped reading, which a test asks for.
+                            return
+                        return
                     self.wfile.write(body)
                     return
                 if payload.get("method") == "initialize":
@@ -132,6 +189,9 @@ class FakeMcpHttpServer:
                     self._send_sse(payload["id"], owner.tools_result)
                     return
                 if payload.get("method") == "tools/call":
+                    if owner.call_connection != "answer":
+                        self._fail_connection(owner.call_connection, payload["id"])
+                        return
                     if owner.call_error_message is not None:
                         self._send_error(payload["id"], owner.call_error_message)
                         return
@@ -175,6 +235,31 @@ class FakeMcpHttpServer:
                     self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self._write_body(body[: len(body) - missing_bytes], pieces)
+
+            def _fail_connection(self, kind: str, request_id: int) -> None:
+                if kind == "reset":
+                    self._reset_partway(request_id)
+                elif kind == "garbage":
+                    self.wfile.write(b"NOT-HTTP\r\n\r\n")
+                elif kind != "drop":
+                    raise AssertionError(f"unknown connection kind: {kind}")
+
+            def _reset_partway(self, request_id: int) -> None:
+                body = json.dumps(
+                    {"jsonrpc": "2.0", "id": request_id, "result": {"content": []}},
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body[: len(body) // 2])
+                # A zero linger turns close into a reset. The reader file holds
+                # the socket open, so it closes first.
+                self.connection.setsockopt(
+                    socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+                )
+                self.rfile.close()
+                self.connection.close()
 
             def _write_body(self, body: bytes, pieces: int) -> None:
                 size = -(-len(body) // pieces)
@@ -546,7 +631,9 @@ def test_http_upstream_retry_attempts_are_exhausted_exactly(
         calls.append(len(calls))
         if len(calls) > 3:
             raise AssertionError("retry budget was not exhausted")
-        raise HttpUpstreamError("upstream HTTP request failed: remote: status 503")
+        raise HttpUpstreamError(
+            "upstream HTTP request failed: remote: status 503", status_code=503
+        )
 
     monkeypatch.setattr(client, "_http_post_once", fail_with_retryable_status)
 
@@ -579,7 +666,9 @@ def test_http_upstream_retry_budget_does_not_grow(
         calls += 1
         if calls > 2:
             raise AssertionError("retry loop exceeded configured budget")
-        raise HttpUpstreamError("upstream HTTP request failed: remote: status 503")
+        raise HttpUpstreamError(
+            "upstream HTTP request failed: remote: status 503", status_code=503
+        )
 
     monkeypatch.setattr(client, "_http_post_once", fail_with_retryable_status)
 
@@ -1060,3 +1149,97 @@ def test_http_upstream_refuses_a_redirect_instead_of_following_it() -> None:
 
     assert "redirect" in str(caught.value)
     assert target.records == [], "no request may reach the redirect target"
+
+
+def test_a_header_the_request_library_cannot_encode_is_not_called_a_redirect() -> None:
+    """http.client writes header values as Latin-1 and raises a ValueError for
+    anything else, before a byte is sent. That is not a redirect, and the value
+    it could not write is a secret, so neither the caller nor the snapshot
+    gets it."""
+    from mcp_broker.config import UpstreamConfig
+    from mcp_broker.upstream_http import HttpUpstreamClient, HttpUpstreamError
+
+    with FakeMcpHttpServer() as server:
+        client = HttpUpstreamClient(
+            UpstreamConfig(
+                name="remote-repo",
+                command=server.url,
+                transport="http",
+                env={"ACCESS_KEY": "UNIT_HEADER_SOURCE"},
+                http_headers={"X-Api-Key": "ACCESS_KEY"},
+            ),
+            environ={"UNIT_HEADER_SOURCE": "unit-secret-Ā"},
+        )
+
+        with pytest.raises(HttpUpstreamError) as caught:
+            client.list_tools(timeout_seconds=2)
+
+    message = "upstream HTTP request failed: remote-repo: UnicodeEncodeError"
+    assert str(caught.value) == message
+    assert caught.value.log_text == message
+    assert caught.value.connection_lost is False
+    assert client.health_snapshot()["last_error"] == message
+    assert server.records == [], "nothing was sent"
+
+
+def _redirect_and_watch(location: bytes, closed: threading.Event) -> tuple[str, threading.Thread]:
+    """A loopback endpoint that answers its one request with a redirect and
+    keeps the connection open, setting `closed` once the client closes it."""
+    listener = socket.create_server(("127.0.0.1", 0))
+    port = listener.getsockname()[1]
+
+    def serve() -> None:
+        with listener:
+            connection, _ = listener.accept()
+        with connection:
+            connection.settimeout(5)
+            request = b""
+            while b"\r\n\r\n" not in request:
+                request += connection.recv(4096)
+            head, _, body = request.partition(b"\r\n\r\n")
+            length = next(
+                int(line.split(b":", 1)[1])
+                for line in head.split(b"\r\n")
+                if line.lower().startswith(b"content-length:")
+            )
+            while len(body) < length:
+                body += connection.recv(4096)
+            # A body the client has not read, on a connection that stays open.
+            connection.sendall(
+                b"HTTP/1.1 302 Found\r\nLocation: " + location
+                + b"\r\nContent-Length: 5\r\n\r\nmoved"
+            )
+            try:
+                if connection.recv(1) == b"":
+                    closed.set()
+            except (TimeoutError, ConnectionResetError):
+                return
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    return f"http://127.0.0.1:{port}/mcp", thread
+
+
+@pytest.mark.parametrize(
+    "location", [b"http://127.0.0.1:9/next", b"http://[SECRET-TOKEN/next", b"/relative"]
+)
+def test_a_refused_redirect_closes_its_response(location: bytes) -> None:
+    """The refusal closes the answer it refused, whether or not urllib could
+    parse its Location; left to the garbage collector, the socket stays open
+    as long as anything holds the error."""
+    from mcp_broker.config import UpstreamConfig
+    from mcp_broker.upstream_http import HttpUpstreamClient, HttpUpstreamError
+
+    closed = threading.Event()
+    url, server = _redirect_and_watch(location, closed)
+    client = HttpUpstreamClient(
+        UpstreamConfig(name="remote-repo", command=url, transport="http"), environ={}
+    )
+
+    with pytest.raises(HttpUpstreamError) as caught:
+        client.list_tools(timeout_seconds=2)
+
+    # The error is still held here, so only a close by the broker ends the connection.
+    assert closed.wait(timeout=3), "the redirect's response was left open"
+    server.join(timeout=5)
+    assert caught.value.log_text == "upstream HTTP request failed: remote-repo: redirect refused"

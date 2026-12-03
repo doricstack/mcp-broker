@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Callable
 
@@ -642,7 +642,9 @@ def test_a_listed_stray_whose_number_left_the_session_is_not_signaled(
         assert not _is_gone(leaver)
     finally:
         if leaver and not _is_gone(leaver):
-            os.kill(leaver, signal.SIGKILL)
+            # It can exit between the check and the signal.
+            with suppress(ProcessLookupError):
+                os.kill(leaver, signal.SIGKILL)
         leader.kill()
         leader.wait(timeout=5)
 

@@ -8,6 +8,7 @@ import time
 from typing import TYPE_CHECKING, Callable, Sequence
 
 from mcp_broker.daemon_helpers import stdio_client_name as _stdio_client_name
+from mcp_broker.error_text import bounded_error_text
 from mcp_broker.upstream_process import run_all
 
 if TYPE_CHECKING:
@@ -121,7 +122,9 @@ class BrokerDaemonRetirementMixin:
         return _stop_clients(named_clients, self._log_stop_failure, self._start_thread)
 
     def _log_stop_failure(self, upstream_name: str, error: Exception) -> None:
-        self._write_log("upstream.stop_error", upstream=upstream_name, error=str(error))
+        self._write_log(
+            "upstream.stop_error", upstream=upstream_name, error=bounded_error_text(error)
+        )
 
     def _shutdown_session_upstreams(self, session_id: str) -> dict[str, object]:
         with self._stdio_upstreams_lock:
@@ -158,7 +161,7 @@ class BrokerDaemonRetirementMixin:
             try:
                 self._reap_idle_upstreams()
             except Exception as exc:  # never let the janitor thread die
-                self._write_log("upstream.reap_error", error=str(exc))
+                self._write_log("upstream.reap_error", error=bounded_error_text(exc))
 
     def _reap_idle_upstreams(
         self,
@@ -200,7 +203,9 @@ class BrokerDaemonRetirementMixin:
                 # closed for good, so it leaves the registry; its record stays.
                 self._finish_retirement(key, client, retired)
                 self._write_log(
-                    "upstream.reap_error", upstream=_stdio_client_name(key), error=str(exc)
+                    "upstream.reap_error",
+                    upstream=_stdio_client_name(key),
+                    error=bounded_error_text(exc),
                 )
                 continue
             if self._finish_retirement(key, client, retired):

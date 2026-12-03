@@ -13,6 +13,7 @@ from mcp_broker.daemon_helpers import (
     stdio_client_key,
     stdio_record_name,
 )
+from mcp_broker.error_text import bounded_error_text
 from mcp_broker.upstream_http import (
     HttpUpstreamError,
     HttpUpstreamTimeout,
@@ -223,6 +224,16 @@ class BrokerDaemonUpstreamMixin:
                     return repair_result
                 self._record_auth_repair_success(upstream_name)
                 return repair_result
+            # The upstream gets the original call a second time, so the log says so.
+            # A log that cannot be written does not undo a repair that worked.
+            try:
+                self._write_upstream_event(
+                    "upstream.retry",
+                    upstream_name,
+                    {"method": "tools/call", "attempt": 1, "attempts": 1, "reason": "auth_repair"},
+                )
+            except Exception:
+                pass
             retry_result = client.call_tool(tool_name, arguments, timeout_seconds=timeout_seconds)
         except Exception:
             self._record_auth_repair_failure(upstream_name)
@@ -337,7 +348,7 @@ class BrokerDaemonUpstreamMixin:
                 self._write_upstream_event(
                     "upstream.stop_error",
                     upstream_name,
-                    {"error": str(exc)},
+                    {"error": bounded_error_text(exc)},
                 )
             except Exception:
                 if not preserve_active_error:
@@ -410,9 +421,16 @@ class BrokerDaemonUpstreamMixin:
                 timeout_seconds=timeout_seconds,
             )
         except HttpUpstreamTimeout as exc:
-            self._log_http_timeout(upstream_name, tool_name, timeout_seconds)
-            raise _broker_timeout(upstream_name, tool_name) from exc
+            self._log_http_timeout(upstream_name, tool_name, timeout_seconds, exc)
+            # The caller is told what a retry was waiting out, such as a reopen.
+            raise _broker_timeout(upstream_name, tool_name, after=exc.after) from exc
         except HttpUpstreamError as exc:
+            # The caller sees the failure; the log keeps it for whoever asks later.
+            self._note_upstream_failure(
+                "upstream.error",
+                upstream_name,
+                {"method": "tools/call", "tool_name": tool_name, "error": bounded_error_text(exc)},
+            )
             raise _broker_error(upstream_name, tool_name, str(exc)) from exc
 
     def _list_upstream(
@@ -431,7 +449,17 @@ class BrokerDaemonUpstreamMixin:
                 upstream_name,
                 {"method": "tools/list", "timeout_seconds": timeout_seconds},
             )
-            return self._http_client(upstream_name).list_tools(timeout_seconds=timeout_seconds)
+            try:
+                return self._http_client(upstream_name).list_tools(
+                    timeout_seconds=timeout_seconds
+                )
+            except HttpUpstreamError as exc:
+                self._note_upstream_failure(
+                    "upstream.error",
+                    upstream_name,
+                    {"method": "tools/list", "error": bounded_error_text(exc)},
+                )
+                raise
         return self._list_stdio_upstream(
             upstream_name,
             timeout_seconds,
@@ -503,22 +531,44 @@ class BrokerDaemonUpstreamMixin:
             },
         )
 
-    def _log_http_timeout(self, upstream_name: str, tool_name: str, timeout_seconds: int) -> None:
-        self._write_upstream_event(
+    def _note_upstream_failure(
+        self, event: str, upstream_name: str, fields: dict[str, object]
+    ) -> None:
+        """Log a failure on its way to the caller; a log that fails does not replace it."""
+        try:
+            self._write_upstream_event(event, upstream_name, fields)
+        except Exception:
+            pass
+
+    def _log_http_timeout(
+        self,
+        upstream_name: str,
+        tool_name: str,
+        timeout_seconds: int,
+        error: HttpUpstreamTimeout,
+    ) -> None:
+        # The error names the failure a retry was waiting out, when there was one.
+        self._note_upstream_failure(
             "upstream.timeout",
             upstream_name,
             {
                 "method": "tools/call",
                 "tool_name": tool_name,
                 "timeout_seconds": timeout_seconds,
+                "error": bounded_error_text(error),
             },
         )
 
 
-def _broker_timeout(upstream_name: str, tool_name: str) -> BrokerToolError:
+def _broker_timeout(
+    upstream_name: str, tool_name: str, *, after: str | None = None
+) -> BrokerToolError:
+    message = f"upstream timed out: {upstream_name}"
+    if after:
+        message += f" after {after}"
     return BrokerToolError(
         code="upstream_timeout",
-        message=f"upstream timed out: {upstream_name}",
+        message=message,
         upstream_name=upstream_name,
         tool_name=tool_name,
     )

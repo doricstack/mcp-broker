@@ -288,10 +288,10 @@ def test_jsonrpc_notification_detection_requires_missing_id_and_string_method() 
 def test_retryable_http_error_detection_matches_only_retryable_statuses() -> None:
     from mcp_broker.upstream_http import HttpUpstreamError, _is_retryable_http_error
 
-    assert _is_retryable_http_error(HttpUpstreamError("upstream failed: status 429"))
-    assert _is_retryable_http_error(HttpUpstreamError("upstream failed: status 503"))
-    assert not _is_retryable_http_error(HttpUpstreamError("upstream failed: status 400"))
-    assert not _is_retryable_http_error(HttpUpstreamError("upstream failed: status 404"))
+    assert _is_retryable_http_error(HttpUpstreamError("upstream failed", status_code=429))
+    assert _is_retryable_http_error(HttpUpstreamError("upstream failed", status_code=503))
+    assert not _is_retryable_http_error(HttpUpstreamError("upstream failed", status_code=400))
+    assert not _is_retryable_http_error(HttpUpstreamError("upstream failed", status_code=404))
     assert not _is_retryable_http_error(HttpUpstreamError("upstream failed without status"))
 
 @pytest.mark.error_simulation

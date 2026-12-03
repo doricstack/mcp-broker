@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -221,7 +222,8 @@ def _fetch_localhost_url(
             payload = response.read()
         # Each fetch gets its own file, so two pulls never share one.
         return _write_new_file(temp_dir, payload)
-    except OSError as exc:
+    except (HTTPException, OSError) as exc:
+        # HTTPException: an answer cut short or not HTTP at all.
         if isinstance(exc, HTTPError):
             # An error response still holds its connection.
             exc.close()

@@ -55,6 +55,10 @@ from mcp_broker.schema import (
 from mcp_broker.profiles import ToolExposureProfile
 from mcp_broker.request_metadata import parse_request_meta as _parse_request_meta
 
+# An upstream tag that says its tools keep no state between calls. Routing
+# reads it, and an upstream that is also read-only may have a call sent twice.
+STATELESS_TAG = "stateless"
+
 
 def _parse_path(path: str, value: Any) -> Path:
     if not isinstance(value, str | Path):

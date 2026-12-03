@@ -12,6 +12,7 @@ import os
 import select
 import signal
 import subprocess
+import sys
 import threading
 import time
 from typing import Any, Callable
@@ -33,13 +34,19 @@ def run_ps(command: list[str], **options: Any) -> subprocess.CompletedProcess[st
     )
 
 
+# How long one ps listing may take before the group is called unlisted.
+LISTING_TIMEOUT_SECONDS = 5.0
+
+
 def group_rows(
     process_group_id: int,
     columns: tuple[str, ...] = (),
+    *,
+    timeout: float = LISTING_TIMEOUT_SECONDS,
 ) -> list[list[str]] | None:
     """`pid pgid <columns>` for each member of the group.
 
-    None when ps failed or the host has none to start.
+    None when ps is unavailable, fails, or times out.
 
     `ps -g` selects by process group on macOS but by session on Linux, so every
     process is listed and filtered here.
@@ -48,8 +55,8 @@ def group_rows(
     for column in columns:
         command += ["-o", column]
     try:
-        result = run_ps(command)
-    except OSError:
+        result = run_ps(command, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
         return None
     if result.returncode != 0:
         return None
@@ -86,9 +93,11 @@ def wait_for_empty_group(process_group_id: int, timeout_seconds: float) -> tuple
     return members
 
 
-def live_members(process_group_id: int) -> tuple[int, ...] | None:
+def live_members(
+    process_group_id: int, timeout: float = LISTING_TIMEOUT_SECONDS
+) -> tuple[int, ...] | None:
     """The members that have not exited. None when ps could not list them."""
-    rows = group_rows(process_group_id, ("stat=",))
+    rows = group_rows(process_group_id, ("stat=",), timeout=timeout)
     if rows is None:
         return None
     return tuple(int(fields[0]) for fields in rows if not fields[2].startswith("Z"))
@@ -118,6 +127,173 @@ def signal_group(
         pass
     for pid in (strays or session_strays)(process_group_id):
         _signal_stray(pid, process_group_id, sig)
+
+
+# <sys/proc_info.h>: the short record of a process, which an exited one no longer has.
+_PROC_PIDT_SHORTBSDINFO = 13
+_SHORT_RECORD_SIZE = 64
+
+
+_darwin_libc: list[Any] = []
+
+
+def _darwin_library(cache: list[Any] = _darwin_libc) -> Any:
+    """The C library, loaded once: a zombie poll asks many times."""
+    import ctypes
+
+    if not cache:
+        cache.append(ctypes.CDLL(None, use_errno=True))
+    return cache[0]
+
+
+def _darwin_is_zombie(pid: int, *, library: Callable[[], Any] = _darwin_library) -> bool:
+    import ctypes
+
+    libc = library()
+    record = ctypes.create_string_buffer(_SHORT_RECORD_SIZE)
+    ctypes.set_errno(0)
+    filled = libc.proc_pidinfo(
+        ctypes.c_int(pid),
+        ctypes.c_int(_PROC_PIDT_SHORTBSDINFO),
+        ctypes.c_uint64(0),
+        record,
+        ctypes.c_int(_SHORT_RECORD_SIZE),
+    )
+    # XNU keeps no short record for an exited process: a number that still
+    # answers signal 0 but has none names a zombie.
+    return filled != _SHORT_RECORD_SIZE and ctypes.get_errno() == errno.ESRCH
+
+
+def _is_zombie(
+    pid: int,
+    platform: str = sys.platform,
+    *,
+    darwin: Callable[[int], bool] = _darwin_is_zombie,
+) -> bool:
+    """Whether the process holding this number has exited and is not yet collected."""
+    if platform == "darwin":
+        return darwin(pid)
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as record:
+            stat = record.read()
+    except OSError:
+        return False
+    # The state follows the command name, which may itself hold ')'.
+    return stat.rpartition(b")")[2].split()[:1] == [b"Z"]
+
+
+class ProcessHandle:
+    """A hold on one process, so a signal cannot reach whoever reuses its number.
+
+    On Linux a pidfd names the process it was opened on for as long as it is
+    open. Where there is no pidfd the number itself is all there is, and the
+    window between the last read of it and the signal stays open.
+    """
+
+    def __init__(self, pid: int, descriptor: int | None, *, gone: bool = False) -> None:
+        self.pid = pid
+        self.descriptor = descriptor
+        self.gone = gone
+
+    def send(self, sig: int) -> bool:
+        """True when the signal was delivered or the process has gone."""
+        try:
+            if self.descriptor is not None:
+                signal.pidfd_send_signal(self.descriptor, sig)
+            else:
+                os.kill(self.pid, sig)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        return True
+
+    def has_ended(self) -> bool:
+        """True once the process has exited, whether or not it is collected."""
+        if self.descriptor is not None:
+            # A pidfd reads ready once its process exits, before it is collected.
+            poller = select.poll()
+            # A pidfd reports only that it can be read, once its process exits.
+            poller.register(self.descriptor)
+            return bool(poller.poll(0))
+        try:
+            os.kill(self.pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        return _is_zombie(self.pid)
+
+    def close(self) -> None:
+        if self.descriptor is not None:
+            os.close(self.descriptor)
+            self.descriptor = None
+
+
+def open_process_handle(
+    pid: int,
+    *,
+    pidfd_open: Callable[[int], int] | None = getattr(os, "pidfd_open", None),
+) -> ProcessHandle:
+    """Hold the process numbered `pid`. Raises OSError when no hold can be had.
+
+    Only a kernel without pidfd (before 5.3) falls back to the number; a pidfd
+    refused for any other reason, a descriptor limit say, is not replaced by it.
+    """
+    if pid <= 0:
+        raise ValueError(f"{pid} names a set of processes, not one")
+    if pidfd_open is not None:
+        try:
+            return ProcessHandle(pid, pidfd_open(pid))
+        except ProcessLookupError:
+            return ProcessHandle(pid, None, gone=True)
+        except OSError as error:
+            if error.errno != errno.ENOSYS:
+                raise
+    # Without a pidfd only the number is held: it is free now or it is not.
+    handle = ProcessHandle(pid, None)
+    handle.gone = handle.has_ended()
+    return handle
+
+
+def signal_if_proven(
+    pid: int,
+    sig: signal.Signals,
+    proven: Callable[[], bool | None],
+    *,
+    wait_seconds: float = 0.5,
+    open_handle: Callable[[int], ProcessHandle] = open_process_handle,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> bool:
+    """Signal `pid` once `proven` answers True for it. True when it has ended.
+
+    The process is held from before the proof is read until the signal, so a
+    number reused after the read names a process the signal does not reach. An
+    answer of None is a read taken mid-exec and is asked again until the wait
+    runs out; False is final. A process that ends meanwhile counts as ended.
+    """
+    try:
+        handle = open_handle(pid)
+    except (OSError, ValueError):
+        return False
+    if handle.gone:
+        return True
+    try:
+        deadline = clock() + wait_seconds
+        while True:
+            answer = proven()
+            if answer is True:
+                return handle.send(sig)
+            if answer is False:
+                return False
+            if handle.has_ended():
+                return True
+            if clock() >= deadline:
+                return False
+            sleep(0.01)
+    finally:
+        handle.close()
 
 
 def signal_child_group(process: subprocess.Popen[bytes], sig: signal.Signals) -> bool:

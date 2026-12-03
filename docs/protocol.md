@@ -86,7 +86,11 @@ Configured upstreams can use:
 - `stdio`: a local command that speaks MCP over stdin/stdout.
 - `http`: MCP Streamable HTTP, using JSON-RPC POST and optional session reuse.
   A 404 for a request that carried a session id means the upstream forgot the
-  session: the broker starts a new one and resends that request once. Each
+  session: the broker starts a new one and resends that request once. A
+  `tools/call` to an upstream that is `mutating` or not tagged `stateless` is
+  not resent: the 404 is the upstream's own answer and does not prove the call
+  did not run. The session is dropped, the caller gets the error, and its next
+  call opens a new session. Each
   request is bounded by the call's timeout. The whole call is bounded by three
   steps, a step being that timeout for each configured attempt plus the
   backoffs between them. The limit is also checked between the pieces of a
@@ -236,9 +240,53 @@ request, `Accept: application/json, text/event-stream`,
 and JSON or SSE response parsing. Env values configured under the upstream are
 resolved at runtime and token values are not written to broker errors. Remote
 HTTP retry is configured per upstream under `health.http_retry_attempts` and
-`health.http_retry_backoff_seconds`; retries apply only to transient HTTP
-statuses `429`, `500`, `502`, `503`, and `504`, while auth failures such as
-`401` fail without retry.
+`health.http_retry_backoff_seconds`; both default to 0, so nothing is retried
+unless an upstream asks for it. Auth failures such as `401` never are.
+
+A request that only reads (the handshake, `tools/list`) is retried after
+`429`, `500`, `502`, `503`, `504` or `530`, or a lost connection. A
+`tools/call` may have acted before a failure came back, so it is retried only
+when the answer proves the upstream did not take it:
+
+- `429`: a rate limiter turned the request away before the tool ran.
+- `502`, `503`, `530`, or a lost connection, only for an upstream that is
+  not `mutating` and carries the `stateless` tag, which together say a call
+  is safe to send twice. `502` and `530` are statuses a gateway in front of
+  the origin sends, a `503` can come from a worker timeout in front of a
+  tool that runs on, and a lost connection gave no answer at all, so each
+  may have been a failure after the tool acted. A `500` is
+  what the tool itself sends when it fails, so a second send would most
+  likely fail the same way, and a `504` means the origin is already slow;
+  neither is retried for a tool call.
+
+A Cloudflare tunnel answers `530` when it cannot reach the origin, but nothing
+in that answer proves which side wrote it: an origin can send the same status
+and the tunnel's very body, in text or as Cloudflare's JSON problem document,
+after it acted. So the body of a `530` is never read, and a tool call to an
+upstream that is `mutating` or not tagged `stateless` is not sent again after
+one; the caller gets the error and decides.
+
+Each retry writes an `upstream.retry` log event once its resend has been
+written to a connected socket, whatever the answer, so a retry the time ran
+out for, or whose connection was refused or timed out, is not on record and
+writing the record cannot spend the resend's time; a log that cannot be
+written does not stop it. The resend after an expired session is recorded the
+same way, after the new session is open and the request is sent. When
+the call's time runs out during a backoff, or while an expired session is
+reopened, the timeout, as the caller gets it, names the status it was waiting
+out. The log and an upstream's `last_error` keep the broker's own words for a
+failure; the upstream's error message goes only to the caller. For a
+refused redirect that is "redirect refused", never the target it named, also
+when the target is one urllib cannot parse; the refused answer is closed at
+once. A header value the request library cannot write is reported by its
+error kind, never by its value.
+
+A connection refused or reset while the request is sent, or closed before
+the status line, reset, broken, cut short or not HTTP while the answer
+arrives, counts as a lost connection. The
+request may have reached the upstream, so a tool call is sent again only under
+the `stateless` rule above; the retry event carries reason `connection_lost`,
+and a timeout during its backoff says "after a lost connection".
 
 `BrokerCore.call_tool` resolves a namespaced tool name to the configured
 upstream and original upstream tool name, passes the upstream call timeout from

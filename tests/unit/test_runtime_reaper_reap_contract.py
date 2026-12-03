@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from functools import partial
 from pathlib import Path
 
@@ -15,6 +15,7 @@ import pytest
 from tests.support.upstream_processes import finished_pid, marked_leader, running_leader
 
 from mcp_broker import runtime_reaper
+from mcp_broker.process_marker import MARKER_VARIABLE
 from mcp_broker.process_table import live_members, wait_for_exit
 from mcp_broker.runtime_reaper import (
     ReapReport,
@@ -462,6 +463,7 @@ def _leader_with_stray() -> Iterator[tuple[subprocess.Popen[bytes], int]]:
         [sys.executable, "-c", _LEADER_WITH_STRAY],
         stdout=subprocess.PIPE,
         start_new_session=True,
+        env=_marked_env(),
     )
     stdout = leader.stdout
     assert stdout is not None
@@ -477,9 +479,14 @@ def _leader_with_stray() -> Iterator[tuple[subprocess.Popen[bytes], int]]:
         stdout.close()
 
 
+def _marked_env() -> dict[str, str]:
+    env = {key: value for key, value in os.environ.items() if key != MARKER_VARIABLE}
+    return {**env, MARKER_VARIABLE: MARK}
+
+
 def test_a_stray_whose_mark_was_not_read_survives_the_group_kill() -> None:
     with _leader_with_stray() as (leader, stray):
-        runtime_reaper._kill_members(leader.pid, (leader.pid,))
+        assert runtime_reaper._kill_members((leader.pid,), MARK) is True
 
         assert leader.wait(timeout=5) == -9
         assert _stays_running(stray, 0.5)
@@ -487,7 +494,284 @@ def test_a_stray_whose_mark_was_not_read_survives_the_group_kill() -> None:
 
 def test_a_stray_whose_mark_was_read_dies_with_the_group() -> None:
     with _leader_with_stray() as (leader, stray):
-        runtime_reaper._kill_members(leader.pid, (leader.pid, stray))
+        assert runtime_reaper._kill_members((leader.pid, stray), MARK) is True
 
         assert leader.wait(timeout=5) == -9
         assert not _stays_running(stray, 5)
+
+
+_LEADER_WITH_A_LATE_MEMBER = """
+import os, subprocess, sys, time
+env = {key: value for key, value in os.environ.items() if key != sys.argv[1]}
+quiet = subprocess.DEVNULL
+late = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'],
+                        env=env, stdin=quiet, stdout=quiet, stderr=quiet)
+print(late.pid, flush=True)
+time.sleep(30)
+"""
+
+
+def test_a_member_that_joined_after_the_proof_is_not_signaled() -> None:
+    # The late member is in the leader's own group and carries no mark: a group
+    # signal would reach it unchecked, so only the proven members are signaled.
+    leader = subprocess.Popen(
+        [sys.executable, "-c", _LEADER_WITH_A_LATE_MEMBER, MARKER_VARIABLE],
+        stdout=subprocess.PIPE,
+        start_new_session=True,
+        env=_marked_env(),
+    )
+    assert leader.stdout is not None
+    late = 0
+    try:
+        late = int(leader.stdout.readline())
+        assert os.getpgid(late) == leader.pid
+
+        assert runtime_reaper._kill_members((leader.pid,), MARK) is True
+
+        assert leader.wait(timeout=5) == -9
+        assert late in (live_members(leader.pid) or ())
+        time.sleep(0.2)
+        assert late in (live_members(leader.pid) or ())
+    finally:
+        if late:
+            with suppress(ProcessLookupError):
+                os.kill(late, signal.SIGKILL)
+        leader.kill()
+        leader.wait(timeout=5)
+        leader.stdout.close()
+
+
+def test_a_proven_number_that_no_longer_shows_the_mark_is_not_signaled() -> None:
+    # Between the proof and the signal the number came to name another process.
+    with running_leader() as stranger:
+        assert runtime_reaper._kill_members((stranger.pid,), MARK) is False
+
+        time.sleep(0.2)
+        assert stranger.poll() is None
+        assert stranger.pid in (live_members(stranger.pid) or ())
+
+
+def test_a_proven_member_that_has_already_exited_is_counted_as_ended() -> None:
+    with marked_leader(MARK) as upstream:
+        assert runtime_reaper._kill_members((finished_pid(), upstream.pid), MARK) is True
+
+        assert upstream.wait(timeout=5) == -9
+
+
+def test_a_group_whose_kill_was_not_finished_keeps_its_record(tmp_path: Path) -> None:
+    # A member that could not be signaled is still running: its record stays,
+    # set aside like an unproven group's, so the next reap can finish the job.
+    paths = _paths(tmp_path)
+    asked: list[tuple[tuple[int, ...], str]] = []
+
+    def refuse(members: tuple[int, ...], marker: str) -> bool:
+        asked.append((members, marker))
+        return False
+
+    with marked_leader(MARK) as upstream:
+        metadata_path = _upstream_record(paths, upstream.pid, broker_pid=finished_pid())
+        later = _stale_record(paths, "zzz-later")
+
+        report = RuntimeReaper(paths, kill_members=refuse).reap()
+
+        assert report == ReapReport(stale_pidfiles=("zzz-later",), unproven_orphans=("upstream",))
+        assert not later.exists()
+        assert asked == [((upstream.pid,), MARK)]
+        assert not metadata_path.exists()
+        assert list(paths.upstream_pid_dir.glob(f"upstream.unproven-{upstream.pid}.json"))
+        assert upstream.poll() is None
+
+
+def _scripted(*listings: tuple[int, ...] | None):
+    """A prover that answers each later listing in turn, then the last one forever."""
+    answers = list(listings)
+
+    def prove(process_group_id: int, marker: str) -> tuple[int, ...] | None:
+        assert marker == MARK
+        return answers.pop(0) if len(answers) > 1 else answers[0]
+
+    return prove
+
+
+def _born_once(pid: int) -> str:
+    return f"start-{pid}"
+
+
+def test_a_member_whose_number_was_reissued_during_the_kill_is_signaled_again() -> None:
+    # 2 died and was collected, and a child forked meanwhile took its number.
+    signaled: list[tuple[int, ...]] = []
+    starts = {1: ["a"], 2: ["b", "c"]}
+
+    def kill(members: tuple[int, ...], marker: str) -> bool:
+        signaled.append(members)
+        return True
+
+    def identity(pid: int) -> str:
+        seen = starts[pid]
+        return seen.pop(0) if len(seen) > 1 else seen[0]
+
+    ended = runtime_reaper._end_proven_group(
+        7, (1, 2), MARK, kill=kill, prove=_scripted((1, 2), ()), identity=identity
+    )
+
+    assert ended is True
+    assert signaled == [(1, 2), (2,)]
+    assert starts == {1: ["a"], 2: ["c"]}
+
+
+@pytest.mark.parametrize(
+    ("listings", "expected", "signals"),
+    [
+        (((1,), (1,), (1,)), False, 3),
+        (((),), True, 1),
+    ],
+    ids=["still-listed", "gone"],
+)
+def test_a_member_whose_start_time_cannot_be_read_is_never_counted_as_signaled(
+    listings: tuple[tuple[int, ...], ...], expected: bool, signals: int
+) -> None:
+    signaled: list[tuple[int, ...]] = []
+
+    def kill(members: tuple[int, ...], marker: str) -> bool:
+        signaled.append(members)
+        return True
+
+    ended = runtime_reaper._end_proven_group(
+        7, (1,), MARK, kill=kill, prove=_scripted(*listings), identity=lambda pid: None
+    )
+
+    assert ended is expected
+    assert signaled == [(1,)] * signals
+
+
+def test_a_last_listing_of_members_already_signaled_ends_the_group() -> None:
+    signaled: list[tuple[int, ...]] = []
+
+    def kill(members: tuple[int, ...], marker: str) -> bool:
+        signaled.append(members)
+        return True
+
+    # Each round meets one new member; the last listing shows only one signaled.
+    ended = runtime_reaper._end_proven_group(
+        7,
+        (1,),
+        MARK,
+        kill=kill,
+        prove=_scripted((2,), (3,), (3,)),
+        identity=lambda pid: f"start-{pid}",
+    )
+
+    assert ended is True
+    assert signaled == [(1,), (2,), (3,)]
+
+
+def test_a_member_forked_during_the_kill_is_proven_and_signaled_too() -> None:
+    signaled: list[tuple[int, ...]] = []
+
+    def kill(members: tuple[int, ...], marker: str) -> bool:
+        signaled.append(members)
+        return True
+
+    # The first two are still dying when listed again; 3 forked meanwhile.
+    ended = runtime_reaper._end_proven_group(
+        7, (1, 2), MARK, kill=kill, prove=_scripted((1, 2, 3), (3,), ()), identity=_born_once
+    )
+
+    assert ended is True
+    assert signaled == [(1, 2), (3,)]
+
+
+@pytest.mark.parametrize(
+    ("kill_answers", "listings", "signaled_rounds"),
+    [
+        # A group that keeps forking new members outlasts the rounds.
+        ([True, True, True], [(2,), (3,), (4,)], 3),
+        # A late member that cannot be proven.
+        ([True], [None], 1),
+        # A member the kill could not finish.
+        ([False], [()], 1),
+    ],
+    ids=["keeps-forking", "late-member-unproven", "kill-unfinished"],
+)
+def test_a_group_not_proven_empty_after_its_kill_keeps_its_record(
+    kill_answers: list[bool],
+    listings: list[tuple[int, ...] | None],
+    signaled_rounds: int,
+) -> None:
+    signaled: list[tuple[int, ...]] = []
+
+    def kill(members: tuple[int, ...], marker: str) -> bool:
+        signaled.append(members)
+        return kill_answers[len(signaled) - 1]
+
+    ended = runtime_reaper._end_proven_group(
+        7, (1,), MARK, kill=kill, prove=_scripted(*listings), identity=_born_once
+    )
+
+    assert ended is False
+    assert len(signaled) == signaled_rounds
+    assert signaled[0] == (1,)
+
+
+# Leads a group, and forks a marked child of the same group on SIGUSR1.
+_FORKS_ON_REQUEST = """
+import signal, subprocess, sys, time
+children = []
+signal.signal(signal.SIGUSR1, lambda *_: children.append(
+    subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])))
+print('running', flush=True)
+time.sleep(60)
+"""
+
+
+def test_a_marked_child_forked_between_the_proof_and_the_kill_is_not_left_behind(
+    tmp_path: Path,
+) -> None:
+    paths = _paths(tmp_path)
+    env = {key: value for key, value in os.environ.items() if key != MARKER_VARIABLE}
+    env[MARKER_VARIABLE] = MARK
+    leader = subprocess.Popen(
+        [sys.executable, "-c", _FORKS_ON_REQUEST],
+        env=env,
+        start_new_session=True,
+        stdout=subprocess.PIPE,
+    )
+    late: list[int] = []
+    signaled: list[tuple[int, ...]] = []
+
+    def fork_then_kill(members: tuple[int, ...], marker: str) -> bool:
+        signaled.append(members)
+        if len(signaled) == 1:
+            os.kill(leader.pid, signal.SIGUSR1)
+            deadline = time.monotonic() + 10
+            while len(live_members(leader.pid) or ()) < 2:
+                assert time.monotonic() < deadline, "the leader did not fork"
+                time.sleep(0.01)
+            late.extend(set(live_members(leader.pid) or ()) - {leader.pid})
+        return runtime_reaper._kill_members(members, marker)
+
+    try:
+        assert leader.stdout is not None
+        assert leader.stdout.readline() == b"running\n"
+        metadata_path = _upstream_record(paths, leader.pid, broker_pid=finished_pid())
+
+        report = RuntimeReaper(paths, kill_members=fork_then_kill).reap()
+
+        assert report == ReapReport(killed_orphans=("upstream",))
+        assert signaled == [(leader.pid,), tuple(late)]
+        assert len(late) == 1
+        assert wait_for_exit(leader, 5)
+        assert not metadata_path.exists()
+        deadline = time.monotonic() + 5
+        while live_members(leader.pid):
+            assert time.monotonic() < deadline, "the late child outlived the reap"
+            time.sleep(0.01)
+    finally:
+        for pid in late:
+            with suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+        with suppress(ProcessLookupError):
+            leader.kill()
+        leader.wait(timeout=5)
+        assert leader.stdout is not None
+        leader.stdout.close()
