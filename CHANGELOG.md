@@ -4,6 +4,12 @@ All notable public changes will be recorded here.
 
 ## Unreleased
 
+## 2.3.0 - 2026-12-13
+
+- Add portable `broker.shared_idle_timeout_seconds` (and
+  `MCP_BROKER_SHARED_IDLE_TIMEOUT_SECONDS` env fallback) so the daemon retires
+  idle shared stdio upstreams without interrupting in-flight calls and
+  respawns them transparently on the next request.
 - Retire Smithery publication (`scripts/smithery_release.py`,
   `smithery-payload-check`, `smithery-publish`, and `SMITHERY_*` Makefile
   variables) after Arcade acquired Smithery in August 2026 and shut down

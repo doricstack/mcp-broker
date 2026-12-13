@@ -235,6 +235,7 @@ def test_schema_field_inventory_matches_migration_fixture() -> None:
         "broker.identity.bundle_version",
         "broker.identity.environment",
         "broker.idle_timeout_seconds",
+        "broker.shared_idle_timeout_seconds",
         "broker.remote_auth",
         "broker.remote_auth.enabled",
         "broker.remote_auth.required",

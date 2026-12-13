@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import partial
+import os
 import threading
 import time
 from typing import TYPE_CHECKING, Callable, Sequence
@@ -163,21 +164,36 @@ class BrokerDaemonRetirementMixin:
             except Exception as exc:  # never let the janitor thread die
                 self._write_log("upstream.reap_error", error=bounded_error_text(exc))
 
+    def _shared_idle_timeout_seconds(self) -> float:
+        """Configured idle eviction window for shared stdio upstreams (0 disables)."""
+        cfg = getattr(self, "broker_config", None)
+        configured = int(getattr(getattr(cfg, "broker", None), "shared_idle_timeout_seconds", 0) or 0)
+        if configured > 0:
+            return float(configured)
+        raw_env = os.environ.get("MCP_BROKER_SHARED_IDLE_TIMEOUT_SECONDS", "").strip()
+        if raw_env:
+            try:
+                parsed = int(raw_env)
+                if parsed > 0:
+                    return float(parsed)
+            except ValueError:
+                pass
+        return 0.0
+
     def _reap_idle_upstreams(
         self,
         *,
         now: float | None = None,
     ) -> list[tuple[str | tuple[str, str], StdioUpstreamClientProtocol, tuple[int, ...]]]:
-        """Close and evict dead stdio clients or idle per-session clients.
+        """Close and evict dead stdio clients, idle per-session clients, or idle
+        shared stdio clients when shared_idle_timeout_seconds > 0.
 
-        Shared upstreams remain long-lived while running, but every exited client
-        is reaped so its stdio pipes do not remain open until daemon shutdown. A
-        client with a request in flight is left alone. Each one is retired under
-        the registry lock and closed OUTSIDE it (close() SIGKILLs a process group
-        and can be slow), then popped - but only the exact client that was closed.
-        A caller asking for its key meanwhile waits and gets a new client.
+        Shared upstreams remain long-lived by default (shared_idle_timeout_seconds=0),
+        but when configured (or MCP_BROKER_SHARED_IDLE_TIMEOUT_SECONDS > 0) idle shared
+        processes are retired to reclaim memory and respawned transparently on next call.
         """
         current = time.monotonic() if now is None else now
+        shared_idle_limit = self._shared_idle_timeout_seconds()
         with self._stdio_upstreams_lock:
             snapshot = list(self._stdio_upstreams.items())
         reaped: list[
@@ -188,9 +204,10 @@ class BrokerDaemonRetirementMixin:
             exited = client.status == "exited"
             idle_limit: float | None = None
             if not exited:
-                if not isinstance(key, tuple):
-                    continue
-                idle_limit = client.upstream.resources.idle_timeout_seconds
+                if isinstance(key, tuple):
+                    idle_limit = client.upstream.resources.idle_timeout_seconds
+                else:
+                    idle_limit = shared_idle_limit
                 if idle_limit <= 0:
                     continue
             retired = self._retire_upstream(key, client, idle_limit, current)
