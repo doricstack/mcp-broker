@@ -2,8 +2,13 @@
 
 All notable public changes will be recorded here.
 
-## Unreleased
+## 2.2.0 - 2026-12-13
 
+- Eliminate per-request `ps` storms, cache passive auth probes, and add a
+  zero-dependency Rust `mcp-broker-client` shim built idempotently during
+  `make setup` (`SKIP_RUST_CLIENT=1` skips the native build).
+- Add the `opencode` client profile to `config/broker.example.yaml` and the
+  runtime Makefile targets.
 - Orphan cleanup rejects unterminated Linux marker fields and ambiguous macOS
   argument layouts. The first process listing keeps its 5 seconds and each
   later one is bounded by the remaining proof time. A Linux read taken while

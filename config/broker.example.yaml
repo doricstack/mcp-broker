@@ -65,6 +65,10 @@ profiles:
     max_tools: 80
     compact_tools_enabled: true
     broker_tool_name_style: snake
+  opencode:
+    max_tools: 80
+    compact_tools_enabled: true
+    broker_tool_name_style: snake
   docker:
     max_tools: 80
     compact_tools_enabled: true
