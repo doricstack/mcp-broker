@@ -38,9 +38,6 @@ def _public_coordinate_values(make_vars: dict[str, str]) -> set[str]:
         "MCP_REGISTRY_NAME",
         "HOMEBREW_TAP_REPO",
         "HOMEBREW_TAP_REF",
-        "SMITHERY_QUALIFIED_NAME",
-        "SMITHERY_NAMESPACE",
-        "SMITHERY_RELEASE_ID",
         "GLAMA_MAINTAINER",
         "DOCKER_REGISTRY_HOST",
         "DOCKER_REGISTRY_SERVICE",
@@ -66,9 +63,6 @@ def _public_coordinate_values(make_vars: dict[str, str]) -> set[str]:
         "DOCKER_HUB_TAGS_URL",
         "HOMEBREW_TAP_URL",
         "HOMEBREW_TAP_CLONE_URL",
-        "SMITHERY_LISTING_URL",
-        "SMITHERY_API_BASE_URL",
-        "SMITHERY_MCP_URL",
         "GLAMA_LISTING_URL",
         "GLAMA_SCHEMA_URL",
         "PULSEMCP_LISTING_URL",
@@ -200,7 +194,6 @@ def test_publish_everywhere_orchestration_is_sequenced_and_parallel() -> None:
         "MCP_PUBLISHER_RELEASE_DOWNLOAD_BASE_URL",
         "NPM_REGISTRY_URL",
         "HOMEBREW_TAP_CLONE_URL",
-        "SMITHERY_API_BASE_URL",
     ]:
         assert variable in make_vars
     assert "$(PYPI_PROJECT_NAME)" in make_vars["PYPI_VERSION_URL"]
@@ -218,9 +211,9 @@ def test_publish_everywhere_orchestration_is_sequenced_and_parallel() -> None:
     assert "$(HOMEBREW_TAP_URL)" in make_vars["HOMEBREW_TAP_CLONE_URL"]
     assert "release-version-check" in release_check_section
     assert "publish-everywhere-check" in release_check_section
-    assert "directory-submission-check mcpb-smoke smithery-payload-check" in release_check_section
+    assert "directory-submission-check mcpb-smoke" in release_check_section
     assert '$(call timed_make,"release-check: publish preflight",publish-everywhere-check)' in release_check_section
-    assert '$(call timed_make,"release-check: directory and bundle metadata",$(call parallel_make_args,$(PUBLISH_CHECK_JOBS)) directory-submission-check mcpb-smoke smithery-payload-check)' in release_check_section
+    assert '$(call timed_make,"release-check: directory and bundle metadata",$(call parallel_make_args,$(PUBLISH_CHECK_JOBS)) directory-submission-check mcpb-smoke)' in release_check_section
     assert '$(call timed_make,"release: preflight",release-check)' in release_section
     assert '$(call timed_make,"release: publish",PUBLISH_EVERYWHERE_APPLY=1 PUBLISH_EVERYWHERE_SKIP_CHECKS=1 publish-everywhere)' in release_section
     assert "publish-version-check" in check_section
@@ -331,7 +324,7 @@ def test_public_release_live_verification_proves_registry_truth_before_github_la
     assert "--ghcr-registry-manifest-base-url \"$(GHCR_REGISTRY_MANIFEST_BASE_URL)\"" in makefile
     assert "--mcp-registry-search-url \"$(MCP_REGISTRY_SEARCH_URL)\"" in makefile
     assert "--homebrew-formula-url \"$(HOMEBREW_FORMULA_RAW_URL)\"" in makefile
-    assert "--base-url \"$(SMITHERY_API_BASE_URL)\"" in makefile
+    assert "SMITHERY_API_BASE_URL" not in makefile
     assert (
         "MCP_PUBLISHER_RELEASE_DOWNLOAD_BASE_URL=$(make --no-print-directory print-var "
         "VAR=MCP_PUBLISHER_RELEASE_DOWNLOAD_BASE_URL)"

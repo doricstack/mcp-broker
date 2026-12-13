@@ -259,3 +259,23 @@ def test_selector_maps_ci_workflow_to_the_contract_that_asserts_it() -> None:
     assert result.returncode == 0, result.stderr
     selected = result.stdout.splitlines()
     assert "tests/journey/test_distribution_contract_part01.py" in selected
+
+
+def test_selector_ignores_deleted_test_file_when_other_affected_tests_exist(tmp_path: Path) -> None:
+    (tmp_path / "tests/unit").mkdir(parents=True)
+    kept = tmp_path / "tests/unit/test_kept.py"
+    kept.write_text("pass\n", encoding="utf-8")
+
+    result = _run_selector(tmp_path, ["tests/unit/test_removed.py", "tests/unit/test_kept.py"])
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["tests/unit/test_kept.py"]
+
+
+def test_selector_refuses_when_only_a_deleted_test_file_changed(tmp_path: Path) -> None:
+    (tmp_path / "tests/unit").mkdir(parents=True)
+
+    result = _run_selector(tmp_path, ["tests/unit/test_removed.py"])
+
+    assert result.returncode == 2
+    assert "affected test selection returned zero tests" in result.stderr

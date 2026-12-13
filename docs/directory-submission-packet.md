@@ -70,39 +70,26 @@ Submit in this order after the package works from a clean machine:
   ingestion. Verify the rendered `server.json` name, provider, GitHub link, and
   description after each public metadata refresh. If the entry disappears,
   submit the public GitHub repository at `${PULSEMCP_SUBMIT_URL}`.
-- Smithery: published via the local stdio/MCPB path. Release
-  `${SMITHERY_RELEASE_ID}` returned `SUCCESS`; MCP URL:
-  `${SMITHERY_MCP_URL}`.
 - Docker MCP Catalog: submit after Dockerfile and custom catalog smoke pass.
+- Smithery (retired / dropped): Arcade acquired Smithery in August 2026 and
+  shut down Smithery's publish API, accounts, API keys, and CLI on October 31,
+  2026, leaving Smithery as a read-only directory powered by Arcade. `mcp-broker`
+  no longer considers or publishes to Smithery and removed the legacy Smithery
+  release adapter and CLI dependency.
 
-Smithery MCPB command after account or namespace auth is ready:
+Claude Desktop MCPB metadata stays at `mcpb/manifest.json`; rerun
+`make mcpb-smoke` before packaging. The MCPB manifest declares a `binary`
+runtime and exposes `UVX command path` so Claude Desktop users can provide an
+absolute `uvx` path when the GUI environment cannot find `uvx`. The MCPB schema
+allows rich tool descriptions but does not allow `inputSchema` under `tools`;
+keep schemas out of `mcpb/manifest.json`. The local stdio startup smoke helper
+lives at `scripts/mcpb_stdio_smoke.py`.
 
-```bash
-make smithery-payload-check
-smithery auth login
-smithery namespace use ${SMITHERY_NAMESPACE}
-make smithery-publish
-```
-
-Smithery publishes the MCPB bundle as `server.mcpb`; keep the source manifest
-at `mcpb/manifest.json` and rerun `make mcpb-smoke` before upload. The MCPB
-manifest declares a `binary` runtime for Smithery compatibility and exposes
-`UVX command path` so Claude Desktop users can provide an absolute `uvx` path
-when the GUI environment cannot find `uvx`. The MCPB schema allows rich tool
-descriptions but does not allow `inputSchema` under `tools`; keep schemas out
-of `mcpb/manifest.json`. `make smithery-publish` uses the repo adapter because
-The Smithery CLI version used for validation converts valid MCPB tool entries into a server card without
-`inputSchema`, which the Smithery API rejects. The adapter lives at
-`scripts/smithery_release.py` and injects the source-backed broker facade
-schemas into the Smithery server-card payload.
-The local stdio startup smoke helper lives at `scripts/mcpb_stdio_smoke.py`.
-
-Before a Claude Desktop or Smithery update, run:
+Before a Claude Desktop MCPB update, run:
 
 ```bash
 make mcpb-smoke
 make mcpb-stdio-smoke
-make smithery-payload-check
 ```
 
 MCPB runtime command:

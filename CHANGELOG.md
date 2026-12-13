@@ -2,6 +2,15 @@
 
 All notable public changes will be recorded here.
 
+## Unreleased
+
+- Retire Smithery publication (`scripts/smithery_release.py`,
+  `smithery-payload-check`, `smithery-publish`, and `SMITHERY_*` Makefile
+  variables) after Arcade acquired Smithery in August 2026 and shut down
+  Smithery's publish API, accounts, API keys, and CLI on October 31, 2026.
+  Claude Desktop `.mcpb` packaging (`mcpb/manifest.json`, `mcpb-pack`,
+  `mcpb-smoke`, `mcpb-stdio-smoke`) remains supported.
+
 ## 2.2.0 - 2026-12-13
 
 - Eliminate per-request `ps` storms, cache passive auth probes, and add a

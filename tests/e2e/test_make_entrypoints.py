@@ -73,8 +73,6 @@ def test_make_help_exposes_broker_entrypoints() -> None:
         "mcpb-stdio-smoke",
         "mcpb-smoke",
         "mcpb-validate",
-        "smithery-payload-check",
-        "smithery-publish",
         "config-init",
         "bundle-validate",
         "deployment-stage",

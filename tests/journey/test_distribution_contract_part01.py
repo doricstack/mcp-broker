@@ -43,9 +43,6 @@ def _public_coordinate_values(make_vars: dict[str, str]) -> set[str]:
         "MCP_REGISTRY_NAME",
         "HOMEBREW_TAP_REPO",
         "HOMEBREW_TAP_REF",
-        "SMITHERY_QUALIFIED_NAME",
-        "SMITHERY_NAMESPACE",
-        "SMITHERY_RELEASE_ID",
         "GLAMA_MAINTAINER",
         "DOCKER_REGISTRY_HOST",
         "DOCKER_REGISTRY_SERVICE",
@@ -71,9 +68,6 @@ def _public_coordinate_values(make_vars: dict[str, str]) -> set[str]:
         "DOCKER_HUB_TAGS_URL",
         "HOMEBREW_TAP_URL",
         "HOMEBREW_TAP_CLONE_URL",
-        "SMITHERY_LISTING_URL",
-        "SMITHERY_API_BASE_URL",
-        "SMITHERY_MCP_URL",
         "GLAMA_LISTING_URL",
         "GLAMA_SCHEMA_URL",
         "PULSEMCP_LISTING_URL",
@@ -250,12 +244,9 @@ def test_mcpb_distribution_targets_package_and_smoke_bundle() -> None:
     assert "mcpb-pack:" in makefile
     assert "mcpb-smoke:" in makefile
     assert "mcpb-stdio-smoke:" in makefile
-    assert "smithery-payload-check:" in makefile
-    assert "smithery-publish:" in makefile
-    assert "scripts/smithery_release.py" in makefile
-    assert 'PYTHONPATH="$(PYTHONPATH)" $(PYTHON) "$(ROOT)/scripts/smithery_release.py"' in makefile
-    assert "SMITHERY_USER_AGENT ?=" in makefile
-    assert 'SMITHERY_USER_AGENT="$(SMITHERY_USER_AGENT)"' in makefile
+    assert "smithery-payload-check:" not in makefile
+    assert "smithery-publish:" not in makefile
+    assert "scripts/smithery_release.py" not in makefile
     assert "scripts/mcpb_stdio_smoke.py" in makefile
     assert '@$(NPX) -y @anthropic-ai/mcpb pack "$(ROOT)/mcpb" "$(MCPB_OUTPUT)"' in makefile
     assert '@$(NPX) -y @anthropic-ai/mcpb info "$(MCPB_SMOKE_OUTPUT)"' in makefile
