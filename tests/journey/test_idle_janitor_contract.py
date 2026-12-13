@@ -106,6 +106,26 @@ def test_never_reaps_shared_upstream(tmp_path: Path) -> None:
     assert "shared" in daemon._stdio_upstreams
 
 
+def test_reaps_idle_shared_upstream_when_shared_idle_timeout_configured(tmp_path: Path) -> None:
+    daemon = _daemon(tmp_path)
+    assert daemon.broker_config is not None
+    object.__setattr__(daemon.broker_config.broker, "shared_idle_timeout_seconds", 60)
+    client = _client(daemon, "shared", tmp_path)
+    client.ensure_running()
+    client.record_activity(monotonic_seconds=100.0)
+    daemon._stdio_upstreams["shared"] = client
+
+    # Still within timeout -> kept alive.
+    assert daemon._reap_idle_upstreams(now=150.0) == []
+    assert "shared" in daemon._stdio_upstreams
+
+    # Past shared_idle_timeout_seconds -> cleanly retired and process exited.
+    reaped = daemon._reap_idle_upstreams(now=170.0)
+    assert [key for key, _c, _rem in reaped] == ["shared"]
+    assert "shared" not in daemon._stdio_upstreams
+    assert client.status != "running"
+
+
 def test_reaps_exited_shared_upstream(tmp_path: Path) -> None:
     daemon = _daemon(tmp_path)
 

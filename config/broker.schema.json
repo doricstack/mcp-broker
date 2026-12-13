@@ -71,6 +71,10 @@
         "idle_timeout_seconds": {
           "$ref": "#/$defs/positiveInteger"
         },
+        "shared_idle_timeout_seconds": {
+          "type": "integer",
+          "minimum": 0
+        },
         "socket_read_timeout_seconds": {
           "$ref": "#/$defs/positiveInteger"
         },

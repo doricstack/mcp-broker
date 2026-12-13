@@ -175,6 +175,7 @@ class BrokerSettings:
     identity: BrokerIdentityConfig = field(default_factory=BrokerIdentityConfig)
     tool_namespace_separator: str = "."
     idle_timeout_seconds: int = DEFAULT_IDLE_TIMEOUT_SECONDS
+    shared_idle_timeout_seconds: int = 0
     socket_read_timeout_seconds: int = DEFAULT_SOCKET_READ_TIMEOUT_SECONDS
     socket_max_request_bytes: int = DEFAULT_SOCKET_MAX_REQUEST_BYTES
     cpu_watchdog_percent: int = DEFAULT_CPU_WATCHDOG_PERCENT
@@ -182,6 +183,8 @@ class BrokerSettings:
     remote_auth: RemoteBrokerAuthConfig = field(default_factory=RemoteBrokerAuthConfig)
 
     def __post_init__(self) -> None:
+        if isinstance(self.shared_idle_timeout_seconds, bool) or self.shared_idle_timeout_seconds < 0:
+            raise ConfigError("broker.shared_idle_timeout_seconds must be a non-negative integer")
         object.__setattr__(
             self,
             "socket_read_timeout_seconds",
@@ -206,6 +209,7 @@ class BrokerSettings:
             identity=BrokerIdentityConfig.from_mapping(data.get("identity")),
             tool_namespace_separator=str(data.get("tool_namespace_separator", ".")),
             idle_timeout_seconds=int(data.get("idle_timeout_seconds", DEFAULT_IDLE_TIMEOUT_SECONDS)),
+            shared_idle_timeout_seconds=int(data.get("shared_idle_timeout_seconds", 0)),
             socket_read_timeout_seconds=_parse_positive_broker_int(
                 "broker.socket_read_timeout_seconds",
                 data.get("socket_read_timeout_seconds", DEFAULT_SOCKET_READ_TIMEOUT_SECONDS),
