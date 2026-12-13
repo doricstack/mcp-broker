@@ -55,7 +55,7 @@
     },
     {
       "changed": "mk/bootstrap.mk",
-      "runTests": ["tests/unit/test_venv_owner.py"]
+      "runTests": ["tests/unit/test_venv_owner.py", "tests/unit/test_build_rust_client.py"]
     },
     {
       "changed": "mk/**",
