@@ -67,7 +67,7 @@ class StdioUpstreamLifecycleMixin:
         _restart_count: int
         _last_error: str | None
         _initialized: bool
-        _stdout_buffer: bytes
+        _stdout_buffer: bytearray
 
         @property
         def state_dir(self) -> Path: ...
@@ -195,7 +195,7 @@ class StdioUpstreamLifecycleMixin:
         try:
             self._write_process_metadata()
             self._initialized = False
-            self._stdout_buffer = b""
+            self._stdout_buffer = bytearray()
             # A close on another thread ends the pipes, so look before using them.
             self._refuse_when_closed()
             stderr = process.stderr

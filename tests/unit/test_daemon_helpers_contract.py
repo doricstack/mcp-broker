@@ -840,3 +840,79 @@ def test_passive_auth_probe_joins_two_missing_auth_sources_with_a_comma_and_spac
             "env:UPSTREAM_TOKEN, env:UPSTREAM_EXTRA"
         ),
     }
+
+
+def test_read_secret_text_caches_by_stat_and_invalidates_on_change_or_removal(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    class CountingPath:
+        def __init__(self, path: Path) -> None:
+            self._path = path
+            self.reads = 0
+
+        def __fspath__(self) -> str:
+            return os.fspath(self._path)
+
+        def read_text(self, *, encoding: str) -> str:
+            assert encoding == "utf-8"
+            self.reads += 1
+            return self._path.read_text(encoding=encoding)
+
+    secret = tmp_path / "secret.txt"
+    secret.write_text("alpha", encoding="utf-8")
+    tracked = CountingPath(secret)
+
+    # First read populates cache; second identical read hits cache without re-reading.
+    assert daemon_helpers._read_secret_text(tracked) == "alpha"
+    assert daemon_helpers._read_secret_text(tracked) == "alpha"
+    assert tracked.reads == 1
+    assert str(secret) in daemon_helpers._SECRET_TEXT_CACHE
+
+    # Size change invalidates.
+    secret.write_text("alpha-updated", encoding="utf-8")
+    assert daemon_helpers._read_secret_text(tracked) == "alpha-updated"
+    assert tracked.reads == 2
+
+    # mtime change with same size invalidates.
+    st = secret.stat()
+    os.utime(secret, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+    assert daemon_helpers._read_secret_text(tracked) == "alpha-updated"
+    assert tracked.reads == 3
+
+    # Mode change invalidates.
+    secret.chmod(0o600)
+    secret.chmod(0o640)
+    assert daemon_helpers._read_secret_text(tracked) == "alpha-updated"
+    assert tracked.reads == 4
+
+    # Atomic replace (new inode, preserving size and mtime) invalidates.
+    replacement = tmp_path / "replacement.txt"
+    replacement.write_text("bravo-updated", encoding="utf-8")
+    st_before = secret.stat()
+    replacement.chmod(st_before.st_mode & 0o777)
+    os.utime(replacement, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+    os.replace(replacement, secret)
+    assert daemon_helpers._read_secret_text(tracked) == "bravo-updated"
+    assert tracked.reads == 5
+
+    # Deletion invalidates and evicts cache entry.
+    secret.unlink()
+    assert daemon_helpers._read_secret_text(tracked) is None
+    assert str(secret) not in daemon_helpers._SECRET_TEXT_CACHE
+
+    # Unreadable path (directory: stat succeeds, read_text raises OSError) evicts cache.
+    directory = tmp_path / "secret-dir"
+    directory.mkdir()
+    daemon_helpers._SECRET_TEXT_CACHE[str(directory)] = ((0, 0, 0, 0), "stale")
+    assert daemon_helpers._read_secret_text(directory) is None
+    assert str(directory) not in daemon_helpers._SECRET_TEXT_CACHE
+
+    # Non-PathLike readable raising OSError returns None cleanly.
+    class FailingSecret:
+        def read_text(self, *, encoding: str) -> str:
+            raise OSError("denied")
+
+    assert daemon_helpers._read_secret_text(FailingSecret()) is None
+    assert daemon_helpers._read_secret_text(123) is None

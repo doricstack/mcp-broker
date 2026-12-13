@@ -872,3 +872,79 @@ def test_asking_whether_a_group_exists_does_not_signal_it() -> None:
         leader.kill()
         leader.wait(timeout=10)
         leader.stdout.close()
+
+
+def test_batch_process_table_caches_ps_by_columns_and_getsid_by_pid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ps_commands: list[list[str]] = []
+    sid_calls: list[int] = []
+
+    def fake_run_ps(
+        command: list[str], **options: object
+    ) -> subprocess.CompletedProcess[str]:
+        ps_commands.append(command)
+        if "stat=" in command:
+            stdout = "100 100 S\n200 200 S\n300 999 S\n400 888 S\n\n"
+        else:
+            stdout = "100 100 1.0 1024\n200 200 2.0 2048\n300 999 0.5 512\n400 888 0.1 256\n"
+        return subprocess.CompletedProcess(command, 0, stdout=stdout, stderr="")
+
+    def fake_getsid(pid: int) -> int:
+        sid_calls.append(pid)
+        if pid == 300:
+            return 100
+        if pid == 400:
+            raise ProcessLookupError(pid)
+        return pid
+
+    monkeypatch.setattr(process_table, "run_ps", fake_run_ps)
+    monkeypatch.setattr(process_table.os, "getsid", fake_getsid)
+
+    with process_table.batch_process_table():
+        first = process_table.group_rows(100, ("pcpu=", "rss="))
+        second = process_table.group_rows(200, ("pcpu=", "rss="))
+        third = process_table.group_rows(100, ("stat=",))
+        fourth = process_table.group_rows(200, ("stat=",))
+
+    assert first == [["100", "100", "1.0", "1024"], ["300", "999", "0.5", "512"]]
+    assert second == [["200", "200", "2.0", "2048"]]
+    assert third == [["100", "100", "S"], ["300", "999", "S"]]
+    assert fourth == [["200", "200", "S"]]
+    # One ps per distinct columns tuple.
+    assert len(ps_commands) == 2
+    # Each pid queried via os.getsid at most once across all 4 calls.
+    assert sorted(sid_calls) == [100, 200, 300, 400]
+
+    # Outside the batch context, ps runs fresh and getsid is not cached.
+    ps_commands.clear()
+    sid_calls.clear()
+    assert process_table.group_rows(100, ("pcpu=", "rss=")) == first
+    assert process_table.group_rows(100, ("pcpu=", "rss=")) == first
+    assert len(ps_commands) == 2
+    assert sid_calls.count(300) == 2
+
+
+def test_batch_process_table_caches_failed_ps_and_resets_after_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+
+    def failing_ps(
+        command: list[str], **options: object
+    ) -> subprocess.CompletedProcess[str]:
+        nonlocal calls
+        calls += 1
+        return subprocess.CompletedProcess(command, 1, stdout="", stderr="err")
+
+    monkeypatch.setattr(process_table, "run_ps", failing_ps)
+
+    with pytest.raises(RuntimeError, match="abort"):
+        with process_table.batch_process_table():
+            assert process_table.group_rows(100, ("pcpu=",)) is None
+            assert process_table.group_rows(200, ("pcpu=",)) is None
+            raise RuntimeError("abort")
+
+    assert calls == 1
+    assert process_table.group_rows(100, ("pcpu=",)) is None
+    assert calls == 2

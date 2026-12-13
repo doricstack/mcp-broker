@@ -132,3 +132,34 @@ def test_a_host_whose_ps_gives_no_answer_gives_the_watchdog_no_sample(
 
     assert done.returncode == 0, done.stderr
     assert done.stdout == "0.0 None (0.0, None)\n"
+
+
+def test_skip_resource_sampling_bypasses_group_rows_and_restores_on_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[int] = []
+
+    def fake_group_rows(pgid: int, columns: tuple[str, ...] = ()) -> list[list[str]]:
+        calls.append(pgid)
+        return [[str(pgid), str(pgid), "1.5", "2048"]]
+
+    monkeypatch.setattr(watchdog, "group_rows", fake_group_rows)
+
+    with watchdog.skip_resource_sampling():
+        cpu, memory = watchdog.sample_process_group(1234)
+        assert type(cpu) is float
+        assert (cpu, memory) == (0.0, None)
+    assert calls == []
+
+    # Sampling resumes after normal exit.
+    assert watchdog.sample_process_group(1234) == (1.5, 2.0)
+    assert calls == [1234]
+
+    # Sampling also resumes after an exception inside the context.
+    with pytest.raises(RuntimeError, match="boom"):
+        with watchdog.skip_resource_sampling():
+            assert watchdog.sample_process_group(5678) == (0.0, None)
+            raise RuntimeError("boom")
+    assert calls == [1234]
+    assert watchdog.sample_process_group(5678) == (1.5, 2.0)
+    assert calls == [1234, 5678]

@@ -379,7 +379,7 @@ def test_stdio_read_stdout_line_passes_remaining_deadline_to_select(
 
     def fake_read(fd: int, size: int) -> bytes:
         assert fd == 41
-        assert size == 4096
+        assert size == 65536
         return b'{"ok": true}\n{"next": true}'
 
     monkeypatch.setattr(upstream_stdio.time, "monotonic", lambda: 10.0)
@@ -434,7 +434,9 @@ def test_stdio_read_stdout_line_appends_chunks_before_splitting(
     monkeypatch.setattr(upstream_stdio.select, "select", lambda *_args, **_kwargs: ([Readable()], [], []))
     monkeypatch.setattr(upstream_stdio.os, "read", lambda _fd, _size: next(chunks))
 
-    assert client._read_stdout_line(cast(Any, Readable()), deadline=time.monotonic() + 1) == b'{"ok": true}'
+    result = client._read_stdout_line(cast(Any, Readable()), deadline=time.monotonic() + 1)
+    assert type(result) is bytes
+    assert result == b'{"ok": true}'
     assert client._stdout_buffer == b'{"next": true}'
 
 def test_stdio_read_stdout_line_times_out_when_pipe_is_not_readable(
@@ -487,7 +489,7 @@ def test_stdio_read_stdout_line_reports_eof_before_response(
     def read_eof(fd: int, size: int) -> bytes:
         nonlocal reads
         assert fd == 43
-        assert size == 4096
+        assert size == 65536
         reads += 1
         if reads > 1:
             raise AssertionError("EOF must stop after one read")
@@ -520,7 +522,7 @@ def test_stdio_read_stdout_line_reports_eof_without_spinning(
     def fake_read(fd: int, size: int) -> bytes:
         nonlocal reads
         assert fd == 41
-        assert size == 4096
+        assert size == 65536
         reads += 1
         if reads > 1:
             raise AssertionError("EOF must stop after one read")

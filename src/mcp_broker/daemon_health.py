@@ -13,7 +13,9 @@ from mcp_broker.daemon_helpers import (
     per_session_health_snapshot as _per_session_health_snapshot,
 )
 from mcp_broker.error_text import bounded_error_text
+from mcp_broker.process_table import batch_process_table
 from mcp_broker.upstream_stdio import StdioUpstreamError
+from mcp_broker.watchdog import skip_resource_sampling
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -68,7 +70,8 @@ class BrokerDaemonHealthMixin:
         self,
         visible_upstreams: set[str] | None,
     ) -> dict[str, dict[str, object]]:
-        return self._upstream_health(restart_upstreams=visible_upstreams)
+        with skip_resource_sampling():
+            return self._upstream_health(restart_upstreams=visible_upstreams)
 
     def _upstream_health(
         self,
@@ -83,42 +86,43 @@ class BrokerDaemonHealthMixin:
         with self._http_upstreams_lock:
             http_snapshot = dict(self._http_upstreams)
         snapshots: dict[str, dict[str, object]] = {}
-        for name, upstream in sorted(self.broker_config.upstreams.items()):
-            client = stdio_snapshot.get(name)
-            if client is not None:
-                snapshots[name] = self._upstream_health_with_auth(
-                    name,
-                    self._shared_stdio_health_snapshot(
+        with batch_process_table():
+            for name, upstream in sorted(self.broker_config.upstreams.items()):
+                client = stdio_snapshot.get(name)
+                if client is not None:
+                    snapshots[name] = self._upstream_health_with_auth(
                         name,
-                        client,
-                        restart_allowed=restart_upstreams is None or name in restart_upstreams,
-                    ),
-                )
-            elif upstream.mode == "per_call":
-                snapshot = _per_call_health_snapshot(upstream, per_call_snapshot)
-                snapshots[name] = self._upstream_health_with_auth(name, snapshot)
-            elif upstream.mode == "per_session":
-                session_clients = [
-                    active_client
-                    for key, active_client in stdio_snapshot.items()
-                    if isinstance(key, tuple) and key[0] == name
-                ]
-                snapshot = (
-                    _per_session_health_snapshot(session_clients)
-                    if session_clients
-                    else _configured_upstream_health(upstream)
-                )
-                snapshots[name] = self._upstream_health_with_auth(name, snapshot)
-            elif name in http_snapshot:
-                snapshots[name] = self._upstream_health_with_auth(
-                    name,
-                    http_snapshot[name].health_snapshot(),
-                )
-            else:
-                snapshots[name] = self._upstream_health_with_auth(
-                    name,
-                    _configured_upstream_health(upstream),
-                )
+                        self._shared_stdio_health_snapshot(
+                            name,
+                            client,
+                            restart_allowed=restart_upstreams is None or name in restart_upstreams,
+                        ),
+                    )
+                elif upstream.mode == "per_call":
+                    snapshot = _per_call_health_snapshot(upstream, per_call_snapshot)
+                    snapshots[name] = self._upstream_health_with_auth(name, snapshot)
+                elif upstream.mode == "per_session":
+                    session_clients = [
+                        active_client
+                        for key, active_client in stdio_snapshot.items()
+                        if isinstance(key, tuple) and key[0] == name
+                    ]
+                    snapshot = (
+                        _per_session_health_snapshot(session_clients)
+                        if session_clients
+                        else _configured_upstream_health(upstream)
+                    )
+                    snapshots[name] = self._upstream_health_with_auth(name, snapshot)
+                elif name in http_snapshot:
+                    snapshots[name] = self._upstream_health_with_auth(
+                        name,
+                        http_snapshot[name].health_snapshot(),
+                    )
+                else:
+                    snapshots[name] = self._upstream_health_with_auth(
+                        name,
+                        _configured_upstream_health(upstream),
+                    )
         return snapshots
 
     def _shared_stdio_health_snapshot(

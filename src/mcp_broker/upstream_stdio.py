@@ -90,7 +90,7 @@ class StdioUpstreamProcess(StdioUpstreamLifecycleMixin):
         self._last_error: str | None = None
         self._initialized = False
         self._client_capabilities: dict[str, Any] = {}
-        self._stdout_buffer = b""
+        self._stdout_buffer = bytearray()
         # Held for each use of stdin or stdout that returns at once, and to close
         # them, so a closed descriptor number is never used again by mistake.
         self._pipe_lock = threading.Lock()
@@ -271,7 +271,7 @@ class StdioUpstreamProcess(StdioUpstreamLifecycleMixin):
         last_error = self._last_error
         self.stop()
         self._initialized = False
-        self._stdout_buffer = b""
+        self._stdout_buffer = bytearray()
         self._restart_count += 1
         self._last_error = last_error
         self._emit_event(
@@ -513,14 +513,14 @@ class StdioUpstreamProcess(StdioUpstreamLifecycleMixin):
                 raise StdioUpstreamTimeout(f"upstream timed out: {self.upstream.name}")
             with self._pipe_lock:
                 try:
-                    chunk = os.read(stdout.fileno(), 4096)
+                    chunk = os.read(stdout.fileno(), 65536)
                 except (OSError, ValueError) as exc:
                     raise self._stdout_closed() from exc
             if not chunk:
                 raise StdioUpstreamError(f"upstream exited without response: {self.upstream.name}")
             self._stdout_buffer += chunk
         raw, self._stdout_buffer = self._stdout_buffer.split(b"\n", 1)
-        return raw
+        return bytes(raw)
 
     def _stdout_closed(self) -> StdioUpstreamError:
         return StdioUpstreamError(f"upstream stdout closed: {self.upstream.name}")

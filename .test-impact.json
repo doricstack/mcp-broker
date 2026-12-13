@@ -148,6 +148,10 @@
     {
       "changed": "requirements.txt",
       "runTests": ["tests/journey/test_distribution_contract_part*.py"]
+    },
+    {
+      "changed": "tools/**",
+      "runTests": ["tests/e2e/test_rust_client_shim.py"]
     }
   ]
 }
