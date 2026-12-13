@@ -1,4 +1,4 @@
-.PHONY: setup venv deps deps-floor clean
+.PHONY: setup venv deps deps-floor build-rust-client clean
 
 setup: config-init venv deps doctor ## Create config, venv, deps, and verify runtime layout
 	$(call log_success,"Setup complete")
@@ -52,6 +52,12 @@ bundle-validate: ## Validate BUNDLE without changing runtime state
 	@test -f "$(BUNDLE)" || { $(call log_error,"Missing BUNDLE=$(BUNDLE)"); exit 1; }
 	@PYTHONPATH="$(PYTHONPATH)" $(PYTHON) -m mcp_broker.cli bundle validate --bundle "$(BUNDLE)"
 	$(call log_success,"Bundle validation passed")
+
+build-rust-client: ## Build the zero-dependency Rust mcp-broker-client binary into bin/mcp-broker-client
+	@command -v rustc >/dev/null 2>&1 || { $(call log_error,"rustc is required for build-rust-client"); exit 2; }
+	@mkdir -p "$(ROOT)/bin"
+	@rustc --edition=2021 -O -o "$(ROOT)/bin/mcp-broker-client" "$(ROOT)/tools/mcp-broker-client/src/main.rs"
+	$(call log_success,"Built Rust client: $(ROOT)/bin/mcp-broker-client")
 
 clean: ## Remove generated artifacts
 	@rm -rf "$(ROOT)/var/coverage" "$(ROOT)/var/test-logs" "$(ROOT)/var/quality" "$(ROOT)/.pytest_cache" "$(ROOT)/.mutmut-cache" "$(ROOT)/mutants" "$(ROOT)/htmlcov" "$(ROOT)/dist" "$(ROOT)/build"

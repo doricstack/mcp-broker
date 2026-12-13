@@ -7,6 +7,9 @@ member of the group lives, so exits are read here without collecting the child.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 import errno
 import os
 import select
@@ -38,6 +41,43 @@ def run_ps(command: list[str], **options: Any) -> subprocess.CompletedProcess[st
 LISTING_TIMEOUT_SECONDS = 5.0
 
 
+class _ProcessTableBatch:
+    def __init__(self) -> None:
+        self.listings: dict[tuple[str, ...], list[list[str]] | None] = {}
+        self.sids: dict[int, int | None] = {}
+
+
+_BATCH_PS_CACHE: ContextVar[_ProcessTableBatch | None] = ContextVar(
+    "_BATCH_PS_CACHE", default=None
+)
+
+
+@contextmanager
+def batch_process_table() -> Iterator[None]:
+    """Cache `ps -A` listings and `os.getsid` lookups across `group_rows` calls."""
+    token = _BATCH_PS_CACHE.set(_ProcessTableBatch())
+    try:
+        yield
+    finally:
+        _BATCH_PS_CACHE.reset(token)
+
+
+def _list_all_rows(
+    columns: tuple[str, ...],
+    timeout: float,
+) -> list[list[str]] | None:
+    command = ["ps", "-A", "-o", "pid=", "-o", "pgid="]
+    for column in columns:
+        command += ["-o", column]
+    try:
+        result = run_ps(command, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    return [fields for line in result.stdout.splitlines() if (fields := line.split())]
+
+
 def group_rows(
     process_group_id: int,
     columns: tuple[str, ...] = (),
@@ -51,21 +91,22 @@ def group_rows(
     `ps -g` selects by process group on macOS but by session on Linux, so every
     process is listed and filtered here.
     """
-    command = ["ps", "-A", "-o", "pid=", "-o", "pgid="]
-    for column in columns:
-        command += ["-o", column]
-    try:
-        result = run_ps(command, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired):
+    batch = _BATCH_PS_CACHE.get()
+    if batch is None:
+        all_rows = _list_all_rows(columns, timeout)
+    elif columns in batch.listings:
+        all_rows = batch.listings[columns]
+    else:
+        all_rows = _list_all_rows(columns, timeout)
+        batch.listings[columns] = all_rows
+    if all_rows is None:
         return None
-    if result.returncode != 0:
-        return None
-    rows: list[list[str]] = []
-    for line in result.stdout.splitlines():
-        fields = line.split()
-        if fields and _is_member(int(fields[0]), int(fields[1]), process_group_id):
-            rows.append(fields)
-    return rows
+    sids = None if batch is None else batch.sids
+    return [
+        fields
+        for fields in all_rows
+        if _is_member(int(fields[0]), int(fields[1]), process_group_id, sids=sids)
+    ]
 
 
 def group_members(process_group_id: int) -> tuple[int, ...]:
@@ -420,14 +461,25 @@ def _signal_stray(pid: int, session_id: int, sig: signal.Signals) -> None:
         return
 
 
-def _is_member(pid: int, listed_group: int, process_group_id: int) -> bool:
+def _is_member(
+    pid: int,
+    listed_group: int,
+    process_group_id: int,
+    *,
+    sids: dict[int, int | None] | None = None,
+) -> bool:
     """True for the group, and for the session an upstream leads.
 
     A descendant can take a group of its own and stay in that session.
     """
     if listed_group == process_group_id:
         return True
+    if sids is not None and pid in sids:
+        return sids[pid] == process_group_id
     try:
-        return os.getsid(pid) == process_group_id
+        sid: int | None = os.getsid(pid)
     except OSError:
-        return False
+        sid = None
+    if sids is not None:
+        sids[pid] = sid
+    return sid == process_group_id

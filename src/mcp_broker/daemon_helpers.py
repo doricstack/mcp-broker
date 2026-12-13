@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
+import threading
 from typing import Mapping, Protocol, Sequence, runtime_checkable
 
 from mcp_broker.broker import BrokerToolError
@@ -183,13 +184,39 @@ class _ReadableTextFile(Protocol):
     def read_text(self, *, encoding: str) -> str: ...
 
 
+_SECRET_TEXT_CACHE: dict[str, tuple[tuple[int, int, int, int], str]] = {}
+_SECRET_TEXT_CACHE_LOCK = threading.Lock()
+
+
 def _read_secret_text(secret_path: object) -> str | None:
     if not isinstance(secret_path, _ReadableTextFile):
         return None
+    cache_id: tuple[str, tuple[int, int, int, int]] | None = None
+    if isinstance(secret_path, os.PathLike):
+        path_key = os.fsdecode(secret_path)
+        try:
+            st = os.stat(path_key)
+        except OSError:
+            with _SECRET_TEXT_CACHE_LOCK:
+                _SECRET_TEXT_CACHE.pop(path_key, None)
+            return None
+        stamp = (st.st_mtime_ns, st.st_size, st.st_mode, st.st_ino)
+        with _SECRET_TEXT_CACHE_LOCK:
+            cached = _SECRET_TEXT_CACHE.get(path_key)
+            if cached is not None and cached[0] == stamp:
+                return cached[1]
+        cache_id = (path_key, stamp)
     try:
-        return secret_path.read_text(encoding="utf-8")
+        text = secret_path.read_text(encoding="utf-8")
     except OSError:
+        if cache_id is not None:
+            with _SECRET_TEXT_CACHE_LOCK:
+                _SECRET_TEXT_CACHE.pop(cache_id[0], None)
         return None
+    if cache_id is not None:
+        with _SECRET_TEXT_CACHE_LOCK:
+            _SECRET_TEXT_CACHE[cache_id[0]] = (cache_id[1], text)
+    return text
 
 
 def _secret_file_has_value(secret_path: object) -> bool:

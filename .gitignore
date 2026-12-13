@@ -41,3 +41,6 @@ logs/
 
 # Scratch directory a delegated session leaves behind in the checkout.
 .devswarm-temp/
+
+# Compiled optional native client shim binary (built via `make build-rust-client`).
+bin/mcp-broker-client
