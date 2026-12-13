@@ -609,11 +609,10 @@ def test_directory_submission_check_is_make_backed() -> None:
         "Server tab",
         "Connector tab",
         "Settings -> Extensions -> Advanced settings -> Extension Developer -> Install Extension",
-        "make smithery-payload-check",
-        "make smithery-publish",
+        "Smithery (retired / dropped)",
         "make mcpb-stdio-smoke",
         "scripts/mcpb_stdio_smoke.py",
-        "scripts/smithery_release.py",
-        "server.mcpb",
     ]:
         assert term in packet
+    assert "make smithery-publish" not in packet
+    assert "scripts/smithery_release.py" not in packet

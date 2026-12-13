@@ -101,8 +101,8 @@ release path while repository Actions are disabled.
 `make release-check RELEASE_VERSION=<semver>` is the local pre-push contract.
 It refuses to run without an explicit version unless GitHub Actions supplied a
 `v<semver>` release ref. It verifies version alignment, runs the publish
-preflight, and checks directory, MCPB, and Smithery metadata before a release
-tag or GitHub release is created.
+preflight, and checks directory and MCPB metadata before a release tag or
+GitHub release is created.
 
 The release transaction validates local tokens, GHCR package visibility, and
 Docker Hub repository visibility before the first registry write, publishes
@@ -370,7 +370,7 @@ Docker MCP Catalog submission uses the Docker registry PR flow after the
 public repo contains the Dockerfile. The staged PR packet is
 `docs/docker-mcp-registry-submission.md`.
 
-## MCPB, Smithery, Glama, PulseMCP, And Directories
+## MCPB, Glama, PulseMCP, And Directories
 
 Use the clean public GitHub repo as the source for indexers. Submit after the
 README, safety docs, package install path, and registry metadata are stable.
@@ -388,21 +388,15 @@ make mcpb-validate
 make mcpb-pack
 make mcpb-smoke
 make mcpb-stdio-smoke
-make smithery-payload-check
 make directory-submission-check
 ```
 
-Smithery uses the local MCPB path for this release. The hosted or remote path
-waits until `mcp-broker` has a real streamable HTTP broker mode. The MCPB
-manifest stays valid for Claude Desktop with rich descriptions only; MCPB does
-not allow tool `inputSchema` fields. `make smithery-publish` sends a
-Smithery-specific server-card payload and injects the source-backed broker
-facade schemas for `broker_search_tools`, `broker_describe_tool`,
-`broker_call_tool`, and `broker_status`. The target sends the configured
-`SMITHERY_USER_AGENT` so the API request never falls back to Python's default
-HTTP client signature. The first accepted Smithery release
-returned deployment `${SMITHERY_RELEASE_ID}` and MCP URL
-`${SMITHERY_MCP_URL}`; public search indexing may lag.
+The MCPB manifest targets Claude Desktop Extensions using the local stdio path
+and stays valid with rich descriptions only; MCPB does not allow tool
+`inputSchema` fields. Smithery publication has been retired and dropped from
+this project: Arcade acquired Smithery in August 2026 and shut down Smithery's
+publish API, accounts, API keys, and CLI on October 31, 2026, leaving Smithery
+as a read-only directory.
 
 Glama lists the public repo at
 `${GLAMA_LISTING_URL}`. PulseMCP has also appeared from the registry/server.json surface at `${PULSEMCP_LISTING_URL}`. Check that tool names, schemas,

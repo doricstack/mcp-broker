@@ -238,13 +238,6 @@ MCP_PUBLISHER_RELEASE_DOWNLOAD_BASE_URL ?= https://github.com/modelcontextprotoc
 NPM_REGISTRY_URL ?= https://registry.npmjs.org
 NPM_PACKAGE_URL ?= https://www.npmjs.com/package/$(NPM_PACKAGE_NAME)
 DOCKER_HUB_TAGS_URL ?= https://hub.docker.com/r/$(DOCKER_NAMESPACE)/$(DOCKER_IMAGE_NAME)/tags
-SMITHERY_QUALIFIED_NAME ?= $(SMITHERY_NAMESPACE)/$(PACKAGE_SLUG)
-SMITHERY_LISTING_URL ?= https://smithery.ai/servers/$(SMITHERY_QUALIFIED_NAME)
-SMITHERY_API_BASE_URL ?= https://api.smithery.ai
-SMITHERY_USER_AGENT ?= mcp-broker/$(PACKAGE_VERSION) (+$(GITHUB_REPOSITORY_URL))
-SMITHERY_NAMESPACE ?= $(PUBLIC_NAMESPACE)
-SMITHERY_RELEASE_ID ?= aae18669-9500-4a5d-9870-8f9b3bfd404d
-SMITHERY_MCP_URL ?= https://$(PACKAGE_SLUG)--$(PUBLIC_NAMESPACE).run.tools
 GLAMA_LISTING_URL ?= https://glama.ai/mcp/servers/$(GITHUB_REPO)
 GLAMA_MAINTAINER ?= $(GITHUB_OWNER)
 GLAMA_SCHEMA_URL ?= https://glama.ai/mcp/schemas/server.json
@@ -275,7 +268,6 @@ MCPB_SMOKE_DIR    ?= $(TEST_LOG_DIR)/mcpb-smoke
 MCPB_SMOKE_OUTPUT ?= $(MCPB_SMOKE_DIR)/$(PACKAGE_SLUG).mcpb
 MCPB_SMOKE_UNPACK_DIR ?= $(MCPB_SMOKE_DIR)/unpacked
 MCPB_STDIO_COMMAND ?= $(VENV_DIR)/bin/mcp-broker
-SMITHERY_PAYLOAD_OUTPUT ?= $(TEST_LOG_DIR)/smithery-payload.json
 PYTEST_COMMON     ?= --color=yes --force-sugar --maxfail=$(PYTEST_MAXFAIL) --timeout=$(PYTEST_TIMEOUT) $(PYTEST_MARKER_ARGS) $(PYTEST_XDIST_ARGS)
 PYTEST_TARGETED_COMMON ?= --color=yes --force-sugar --maxfail=$(PYTEST_MAXFAIL) --timeout=$(PYTEST_TIMEOUT) $(PYTEST_MARKER_ARGS) $(PYTEST_TARGETED_XDIST_ARGS)
 PYTEST_LIVE_COMMON ?= --color=yes --force-sugar --maxfail=$(PYTEST_MAXFAIL) --timeout=$(PYTEST_LIVE_TIMEOUT) $(PYTEST_MARKER_ARGS) $(PYTEST_XDIST_ARGS)

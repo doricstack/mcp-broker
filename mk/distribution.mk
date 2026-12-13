@@ -1,4 +1,4 @@
-.PHONY: release-smoke package-build package-check package-install-smoke public-stable-surface-smoke public-release-surface-smoke public-release-live-verify npm-account-check npm-package-check npm-smoke npm-release-smoke docker-build docker-smoke docker-buildx _docker-release-builder-ensure docker-mcp-catalog-smoke docker-hub-public-ensure docker-publish-check docker-release-smoke mcpb-validate mcpb-pack mcpb-smoke mcpb-stdio-smoke smithery-payload-check smithery-publish directory-submission-check release-version-resolve release-version-sync release-version-check release-check _release-check-impl release _release-impl publish-version-check publish-everywhere-check _publish-everywhere-check-impl publish-everywhere _publish-everywhere-impl _publish-everywhere-preflight _publish-check-docker-smoke _publish-check-docker-buildx _publish-everywhere-required-env-check _publish-everywhere-auth-preflight _publish-everywhere-docker-hub-public _publish-everywhere-registry-fanout _publish-everywhere-live-verify-registries _publish-everywhere-github-release _publish-everywhere-live-verify-github-release _publish-everywhere-pypi _publish-everywhere-npm _publish-everywhere-docker-auth _publish-everywhere-docker _publish-everywhere-mcp-registry _publish-everywhere-homebrew
+.PHONY: release-smoke package-build package-check package-install-smoke public-stable-surface-smoke public-release-surface-smoke public-release-live-verify npm-account-check npm-package-check npm-smoke npm-release-smoke docker-build docker-smoke docker-buildx _docker-release-builder-ensure docker-mcp-catalog-smoke docker-hub-public-ensure docker-publish-check docker-release-smoke mcpb-validate mcpb-pack mcpb-smoke mcpb-stdio-smoke directory-submission-check release-version-resolve release-version-sync release-version-check release-check _release-check-impl release _release-impl publish-version-check publish-everywhere-check _publish-everywhere-check-impl publish-everywhere _publish-everywhere-impl _publish-everywhere-preflight _publish-check-docker-smoke _publish-check-docker-buildx _publish-everywhere-required-env-check _publish-everywhere-auth-preflight _publish-everywhere-docker-hub-public _publish-everywhere-registry-fanout _publish-everywhere-live-verify-registries _publish-everywhere-github-release _publish-everywhere-live-verify-github-release _publish-everywhere-pypi _publish-everywhere-npm _publish-everywhere-docker-auth _publish-everywhere-docker _publish-everywhere-mcp-registry _publish-everywhere-homebrew
 
 release-smoke: ## Run clean-tree public setup smoke from tracked files
 	@"$(ROOT)/scripts/release-smoke.sh"
@@ -229,24 +229,6 @@ mcpb-stdio-smoke: mcpb-pack broker-status ## Run the MCPB stdio command shape ag
 		--profile "claude"
 	$(call log_success,"MCPB stdio smoke passed")
 
-smithery-payload-check: mcpb-pack ## Build and validate Smithery release payload from the MCPB bundle
-	$(call log_step,"Checking Smithery release payload")
-	@PYTHONPATH="$(PYTHONPATH)" $(PYTHON) "$(ROOT)/scripts/smithery_release.py" "$(MCPB_OUTPUT)" \
-		--name "$(SMITHERY_QUALIFIED_NAME)" \
-		--base-url "$(SMITHERY_API_BASE_URL)" \
-		--dry-run \
-		--payload-output "$(SMITHERY_PAYLOAD_OUTPUT)"
-	@$(PYTHON_BIN) -c 'import json, pathlib; p=json.loads(pathlib.Path("$(SMITHERY_PAYLOAD_OUTPUT)").read_text()); assert p["type"]=="stdio"; assert p["runtime"]=="binary"; assert "configSchema" in p; tools=p["serverCard"]["tools"]; assert all(t.get("inputSchema",{}).get("type")=="object" for t in tools); assert {t["name"] for t in tools}>={"broker_search_tools","broker_describe_tool","broker_call_tool","broker_status"}'
-	$(call log_success,"Smithery payload check passed: $(SMITHERY_PAYLOAD_OUTPUT)")
-
-smithery-publish: smithery-payload-check ## Publish the MCPB bundle to Smithery using the repo payload adapter
-	$(call log_step,"Publishing Smithery MCPB bundle")
-	@SMITHERY_USER_AGENT="$(SMITHERY_USER_AGENT)" \
-		PYTHONPATH="$(PYTHONPATH)" $(PYTHON) "$(ROOT)/scripts/smithery_release.py" "$(MCPB_OUTPUT)" \
-		--name "$(SMITHERY_QUALIFIED_NAME)" \
-		--base-url "$(SMITHERY_API_BASE_URL)"
-	$(call log_success,"Smithery publish target completed: $(SMITHERY_QUALIFIED_NAME)")
-
 directory-submission-check: mcpb-validate ## Validate directory submission packet, server card, registry metadata, and MCPB manifest
 	$(call log_step,"Checking directory submission metadata")
 	@DIRECTORY_SUBMISSION_PACKET="$(DIRECTORY_SUBMISSION_PACKET)" \
@@ -299,7 +281,7 @@ release-check: ## Run the full release transaction preflight before tagging or p
 _release-check-impl:
 	$(call timed_make,"release-check: version",release-version-check)
 	$(call timed_make,"release-check: publish preflight",publish-everywhere-check)
-	$(call timed_make,"release-check: directory and bundle metadata",$(call parallel_make_args,$(PUBLISH_CHECK_JOBS)) directory-submission-check mcpb-smoke smithery-payload-check)
+	$(call timed_make,"release-check: directory and bundle metadata",$(call parallel_make_args,$(PUBLISH_CHECK_JOBS)) directory-submission-check mcpb-smoke)
 	$(call log_success,"Release preflight passed")
 
 release: ## Release transaction: preflight once, then publish every public surface

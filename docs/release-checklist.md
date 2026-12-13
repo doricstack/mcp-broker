@@ -35,7 +35,7 @@ Required result:
 - Mutation score is 100 and no mutants are `survived`, `no_tests`, `skipped`,
   `suspicious`, `timeout`, `check_was_interrupted_by_user`, `segfault`, or
   `not_checked`.
-- Directory submission, MCPB bundle, and Smithery payload metadata validate.
+- Directory submission and MCPB bundle metadata validate.
 - The one-shot local publication target runs `make release RELEASE_APPLY=1`, which
   reuses the preflight and then publishes every registry surface through
   `publish-everywhere`.

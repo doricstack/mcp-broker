@@ -18,7 +18,7 @@ Public release only makes sense if:
 - Issue templates exist for bug reports, config help, and upstream compatibility.
 - GitHub topics are set before the first release: `mcp, model-context-protocol, codex, claude, mcp-server, mcp-gateway, developer-tools, ai-tools`.
 - Package command docs cover `mcp-broker init`, `mcp-broker start`, `mcp-broker status`, and `mcp-broker render`.
-- Distribution docs cover PyPI, `uv`, Homebrew, MCP Registry, Docker MCP Toolkit, Smithery, Glama, PulseMCP, and secondary directory timing.
+- Distribution docs cover PyPI, `uv`, Homebrew, MCP Registry, Docker MCP Toolkit, Glama, PulseMCP, and secondary directory timing.
 - `make public-export-check PUBLIC_REPO=<clean-public-checkout>` passes before any public push.
 - `make public-release-dry-run` passes from a clean exported public checkout before the first public push.
 - The context-reduction measurement links to `docs/context-reduction-measurement.md`.

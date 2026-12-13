@@ -26,7 +26,7 @@ This roadmap is product-facing. Private agent task history and local upstream in
   execution remains unsupported.
 - Keep package, Homebrew, MCP Registry, Docker, and MCPB metadata aligned for each release.
 - Publish Docker images after namespace, tag, SBOM, provenance, and catalog-review choices are confirmed.
-- Complete directory listings after account-level review: Docker MCP Catalog, Smithery, Glama, PulseMCP, and secondary MCP indexes.
+- Complete directory listings after account-level review: Docker MCP Catalog, Glama, PulseMCP, and secondary MCP indexes.
 - Expand provider-specific passive auth probes where upstream token formats are stable and public.
 - Add more migration helpers for users importing existing MCP configs from other clients.
 - Add an authenticated remote broker mode only after the local Unix-socket security contract stays the default and remote auth is enforced before request handling.

@@ -170,17 +170,17 @@ def select_affected_tests(root: Path, changed: list[str]) -> tuple[list[str], li
     for relative in changed:
         path = root / relative
         mapped: set[str] = set()
-        if (
+        is_test_file = (
             relative.startswith("tests/")
-            and path.is_file()
             and path.suffix == ".py"
             and path.name.startswith("test_")
-        ):
+        )
+        if is_test_file and path.is_file():
             mapped.add(relative)
         mapped.update(_python_dependency_tests(root, relative, tests))
         mapped.update(_transitive_dependency_tests(root, relative))
         mapped.update(_declared_tests(root, relative))
-        if not mapped:
+        if not mapped and not (is_test_file and not path.exists()):
             unmapped.append(relative)
         selected.update(mapped)
     return sorted(selected), unmapped
