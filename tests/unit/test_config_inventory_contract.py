@@ -12,8 +12,8 @@ pytestmark = pytest.mark.unit
 ROOT = repo_root()
 PUBLIC_CONFIG_FILE = ROOT / "config" / "broker.example.yaml"
 
-REQUIRED_CLIENT_PROFILES = {"codex", "claude", "agy", "manual-test", "maintenance"}
-LLM_PROFILES = ("codex", "claude", "agy")
+REQUIRED_CLIENT_PROFILES = {"codex", "claude", "agy", "opencode", "manual-test", "maintenance"}
+LLM_PROFILES = ("codex", "claude", "agy", "opencode")
 PUBLIC_EXAMPLE_UPSTREAMS = [
     "example-env-auth",
     "example-file-auth",
@@ -224,6 +224,22 @@ def test_public_example_defines_agy_profile_and_renderer() -> None:
     assert clients["agy"]["format"] == "mcp-settings-json"
     assert clients["agy"]["config_path"] == "$HOME/.gemini/config/mcp_config.json"
     assert clients["agy"]["mcp_allowed_servers"] == ["mcp-broker"]
+
+
+def test_public_example_defines_opencode_profile_and_make_targets() -> None:
+    loaded = yaml.safe_load(PUBLIC_CONFIG_FILE.read_text(encoding="utf-8"))
+    assert isinstance(loaded, dict)
+    profiles = loaded.get("profiles")
+    assert isinstance(profiles, dict)
+
+    assert profiles["opencode"] == {
+        "max_tools": 80,
+        "compact_tools_enabled": True,
+        "broker_tool_name_style": "snake",
+    }
+    makefile_text = read_combined_makefiles(ROOT)
+    assert "opencode-facade-smoke: PROFILE=opencode" in makefile_text
+    assert "opencode-profile-validation: PROFILE=opencode" in makefile_text
 
 
 @pytest.mark.private_contract

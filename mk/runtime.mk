@@ -1,4 +1,4 @@
-.PHONY: runtime-layout doctor runtime-sync-check migrate-runtime-config broker-secrets-sync broker-start broker-stop broker-status broker-wait broker-reap broker-smoke tools-count facade-smoke codex-facade-smoke claude-facade-smoke agy-facade-smoke profile-validation codex-profile-validation claude-profile-validation agy-profile-validation discovery-parity codex-claude-discovery-parity codex-deferred-acceptance secret-import-env deployment-stage deployment-rollback deployment-recover governance-pull governance-apply governance-rollout-control governance-approve governance-reference-control-plane fleet-status-collect break-glass-create break-glass-status service-plan launchagent-install launchagent-load launchagent-uninstall launchagent-unload systemd-install systemd-load systemd-uninstall systemd-unload windows-install windows-load windows-unload linux-container-smoke linux-release-gate windows-powershell-smoke config-backup config-render codex-app-policy project-mcp-audit project-mcp-migrate config-rollback profile-snippet
+.PHONY: runtime-layout doctor runtime-sync-check migrate-runtime-config broker-secrets-sync broker-start broker-stop broker-status broker-wait broker-reap broker-smoke tools-count facade-smoke codex-facade-smoke claude-facade-smoke agy-facade-smoke opencode-facade-smoke profile-validation codex-profile-validation claude-profile-validation agy-profile-validation opencode-profile-validation discovery-parity codex-claude-discovery-parity codex-deferred-acceptance secret-import-env deployment-stage deployment-rollback deployment-recover governance-pull governance-apply governance-rollout-control governance-approve governance-reference-control-plane fleet-status-collect break-glass-create break-glass-status service-plan launchagent-install launchagent-load launchagent-uninstall launchagent-unload systemd-install systemd-load systemd-uninstall systemd-unload windows-install windows-load windows-unload linux-container-smoke linux-release-gate windows-powershell-smoke config-backup config-render codex-app-policy project-mcp-audit project-mcp-migrate config-rollback profile-snippet
 
 runtime-layout: ## Create configured runtime directories
 	$(call log_step,"Runtime layout")
@@ -82,6 +82,9 @@ claude-facade-smoke: facade-smoke ## Exercise compact Claude broker facade throu
 agy-facade-smoke: PROFILE=agy
 agy-facade-smoke: facade-smoke ## Exercise compact AGY broker facade profile
 
+opencode-facade-smoke: PROFILE=opencode
+opencode-facade-smoke: facade-smoke ## Exercise compact OpenCode broker facade profile
+
 profile-validation: runtime-layout broker-reap ## Validate all enabled upstreams for PROFILE using YAML smoke probes
 	@PYTHONPATH="$(PYTHONPATH)" $(PYTHON) -m mcp_broker.profile_validation \
 		--config "$(CONFIG_PATH)" \
@@ -95,6 +98,9 @@ claude-profile-validation: profile-validation ## Validate every configured Claud
 
 agy-profile-validation: PROFILE=agy
 agy-profile-validation: profile-validation ## Validate every configured AGY upstream through the broker
+
+opencode-profile-validation: PROFILE=opencode
+opencode-profile-validation: profile-validation ## Validate every configured OpenCode upstream through the broker
 
 discovery-parity: runtime-layout broker-reap ## Compare broker discovery between PARITY_LEFT_PROFILE and PARITY_RIGHT_PROFILE
 	@PYTHONPATH="$(PYTHONPATH)" $(PYTHON) -m mcp_broker.discovery_parity \
