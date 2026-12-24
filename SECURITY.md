@@ -30,6 +30,10 @@ per-profile allowlists. Use `serialize_calls: true` or `per_session` for tools
 that write to shared accounts, shared files, browser state, filesystem roots,
 or database URLs.
 
+An allowlisted mutating tool can still write to a record its caller does not
+own. Set `call_guard` on the upstream to have a program of yours check each
+call; it fails closed. See `docs/safety.md` for what it does not cover.
+
 Filesystem roots, database URLs, cloud deploy tools, and browser automation
 need narrow profiles. Do not expose them to every client by default.
 
