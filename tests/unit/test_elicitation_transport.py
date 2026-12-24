@@ -23,11 +23,84 @@ from mcp_broker.elicitation import (
 pytestmark = [pytest.mark.unit, pytest.mark.error_simulation]
 
 
+def test_a_reply_too_deep_to_decode_answers_without_killing_the_worker() -> None:
+    # The daemon never writes such a body; a peer that is not the daemon can.
+    # The worker must answer a well-formed reply either way, never die on it.
+    path = Path("/tmp") / f"mb-relay-{uuid4().hex}.sock"
+    deep = (
+        b'{"jsonrpc":"2.0","id":"original","result":'
+        + b"[" * 10000
+        + b"]" * 10000
+        + b"}\n"
+    )
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(path))
+        listener.listen()
+
+        def serve() -> None:
+            connection, _ = listener.accept()
+            with connection:
+                connection.recv(4096)
+                connection.sendall(deep)
+
+        thread = Thread(target=serve)
+        thread.start()
+        output = BytesIO()
+        try:
+            ClientRelay(ClientShim(path), output)._exchange({
+                "jsonrpc": "2.0", "id": "original", "method": "tools/call"})
+            result = json.loads(output.getvalue())
+            assert result["id"] == "original"
+            assert ("result" in result) != ("error" in result)
+        finally:
+            thread.join(timeout=2)
+            path.unlink(missing_ok=True)
+
+
+def test_the_relay_bounds_the_whole_answer_not_each_read() -> None:
+    """A per-read timeout never fires on a peer that sends a byte at a time."""
+    path = Path("/tmp") / f"mb-relay-{uuid4().hex}.sock"
+    trickle_seconds = 2.0
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(path))
+        listener.listen()
+
+        def serve() -> None:
+            connection, _ = listener.accept()
+            with connection:
+                connection.recv(4096)
+                deadline = time.monotonic() + trickle_seconds
+                try:
+                    while time.monotonic() < deadline:
+                        connection.sendall(b" ")
+                        time.sleep(0.02)
+                except OSError:
+                    # The relay gave up on the answer and closed the socket,
+                    # which is the behaviour under test.
+                    return
+
+        thread = Thread(target=serve)
+        thread.start()
+        output = BytesIO()
+        started = time.monotonic()
+        try:
+            ClientRelay(ClientShim(path, timeout_seconds=0.3), output)._exchange({
+                "jsonrpc": "2.0", "id": "original", "method": "tools/call"})
+            elapsed = time.monotonic() - started
+
+            assert elapsed < trickle_seconds / 2
+            result = json.loads(output.getvalue())
+            assert result["id"] == "original"
+            assert "error" in result
+        finally:
+            thread.join(trickle_seconds)
+            path.unlink(missing_ok=True)
+
+
 @pytest.mark.parametrize("response", [b"", b"invalid\n", b"x" * 4097,
     b'{"id":"wrong","result":{}}\n', b'{"id":"original","result":{}}\n',
     b'{"jsonrpc":"1.0","id":"original","result":{}}\n'])
-def test_async_exchange_returns_transport_error_on_early_close_or_bad_response(monkeypatch, response):
-    monkeypatch.setattr("mcp_broker.client_relay.DEFAULT_SOCKET_MAX_REQUEST_BYTES", 4096)
+def test_async_exchange_returns_transport_error_on_early_close_or_bad_response(response):
     path = Path("/tmp") / f"mb-relay-{uuid4().hex}.sock"
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
         listener.bind(str(path))
@@ -43,7 +116,7 @@ def test_async_exchange_returns_transport_error_on_early_close_or_bad_response(m
         thread.start()
         output = BytesIO()
         try:
-            ClientRelay(ClientShim(path), output)._exchange({
+            ClientRelay(ClientShim(path), output, response_limit=4096)._exchange({
                 "jsonrpc": "2.0", "id": "original", "method": "tools/call"})
             result = json.loads(output.getvalue())
             assert result["id"] == "original"

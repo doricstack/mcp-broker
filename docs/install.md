@@ -94,8 +94,11 @@ mcp-broker stdio --init-if-missing
 That command starts the broker daemon and stdio facade in one process, using
 the configured runtime root, socket path, config path, and profile.
 
-Windows uses a PowerShell Scheduled Task. It follows the same runtime-root and
-config contract as macOS and Linux.
+Windows startup is unsupported for now. The daemon is POSIX only: it takes its
+lock with `fcntl`, which Windows does not have, so it cannot start there until
+that lock has a Windows path. The PowerShell Scheduled Task commands below
+render and register a task with the same runtime-root and config contract as
+macOS and Linux, but that task cannot start a working daemon yet.
 
 ## Create Private Config
 
@@ -193,7 +196,10 @@ make systemd-uninstall SYSTEMD_APPLY=1
 
 ## Install Windows Scheduled Task
 
-Windows startup uses PowerShell Scheduled Task commands:
+Windows startup is unsupported until the daemon's lock has a Windows path; the
+daemon is POSIX only. These PowerShell Scheduled Task commands render, register
+and remove the task, but the task they register cannot start a working daemon
+yet:
 
 ```powershell
 make service-plan SERVICE_PLAN_PLATFORM=windows MCP_BROKER_DAEMON_COMMAND="$(Get-Command mcp-broker-daemon).Source"

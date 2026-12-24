@@ -31,6 +31,9 @@ _PROC_ROOT = Path("/proc")
 
 _PS_TIMEOUT_SECONDS = 5
 
+_BOOT_SESSION_COMMAND = ("/usr/sbin/sysctl", "-n", "kern.bootsessionuuid")
+_BOOT_SESSION_TIMEOUT_SECONDS = 5
+
 # A member that exits mid-check shows nothing; a second listing drops it.
 _PROOF_LISTINGS = 2
 # How long a member that shows no environment, as one in exec does, is
@@ -88,6 +91,8 @@ class ReapReport:
     unproven_orphans: tuple[str, ...] = ()
     # Record files left where they are because they cannot be read.
     unreadable_records: tuple[str, ...] = ()
+    # Socket records naming a socket outside the runtime's sockets directory.
+    skipped_sockets: tuple[str, ...] = ()
 
 
 class RuntimeReaper:
@@ -107,6 +112,7 @@ class RuntimeReaper:
         stale_pidfiles: list[str] = []
         killed_orphans: list[str] = []
         stale_sockets: list[str] = []
+        skipped_sockets: list[str] = []
         unproven_orphans: list[str] = []
         unreadable: list[str] = []
         boot = boot_identity()
@@ -163,6 +169,7 @@ class RuntimeReaper:
                 metadata_path.unlink(missing_ok=True)
                 stale_pidfiles.append(name)
 
+        sockets_dir = self.paths.sockets_dir.resolve()
         for metadata_path, metadata in self._owned_records(
             self.paths.socket_owner_dir, unreadable
         ):
@@ -173,7 +180,20 @@ class RuntimeReaper:
                 pid, _recorded_identity(metadata, "start_time")
             ):
                 continue
-            socket_path = self.paths.sockets_dir / socket_name
+            recorded_path = metadata.get("socket_path")
+            if isinstance(recorded_path, str) and recorded_path:
+                socket_path = Path(recorded_path)
+            else:
+                # Records written before the path was kept name only a file in
+                # the runtime's own socket directory.
+                socket_path = sockets_dir / socket_name
+            if socket_path.parent.resolve() != sockets_dir:
+                # The daemon bound its socket somewhere else. Unlinking the
+                # basename under runtime/sockets would remove a file this
+                # record never named, so the file is left alone.
+                metadata_path.unlink(missing_ok=True)
+                skipped_sockets.append(socket_name)
+                continue
             socket_path.unlink(missing_ok=True)
             metadata_path.unlink(missing_ok=True)
             stale_sockets.append(socket_name)
@@ -184,6 +204,7 @@ class RuntimeReaper:
             stale_sockets=tuple(stale_sockets),
             unproven_orphans=tuple(unproven_orphans),
             unreadable_records=tuple(unreadable),
+            skipped_sockets=tuple(skipped_sockets),
         )
 
     def _owned_records(
@@ -247,13 +268,16 @@ def write_socket_metadata(
     socket_name: str,
     pid: int,
     broker_pid: int,
+    socket_path: Path | None = None,
 ) -> Path:
     paths.ensure()
     metadata_path = paths.socket_owner_dir / f"{socket_name}.json"
+    recorded_path = (paths.sockets_dir / socket_name if socket_path is None else socket_path).resolve()
     _write_metadata(
         metadata_path,
         {
             "socket_name": socket_name,
+            "socket_path": str(recorded_path),
             "pid": pid,
             "owner": OWNER,
             "broker_pid": broker_pid,
@@ -272,6 +296,11 @@ def format_report(report: ReapReport) -> list[str]:
         lines.append(f"killed orphan process groups: {', '.join(report.killed_orphans)}")
     if report.stale_sockets:
         lines.append(f"removed stale sockets: {', '.join(report.stale_sockets)}")
+    if report.skipped_sockets:
+        lines.append(
+            "skipped socket records that name a socket outside the runtime: "
+            f"{', '.join(report.skipped_sockets)}"
+        )
     if report.unproven_orphans:
         lines.append(
             "left running, not proven to be the upstream's, record kept: "
@@ -355,13 +384,13 @@ def process_start_time(pid: int) -> str | None:
     return reader(pid)
 
 
-def boot_identity() -> str | None:
+def boot_identity(platform: str = sys.platform, proc_root: Path = _PROC_ROOT) -> str | None:
     """A value that changes when the host may hand out earlier pids afresh.
 
     None when the host will not say.
     """
-    if sys.platform == "linux":
-        return _linux_boot_identity(_PROC_ROOT)
+    if platform == "linux":
+        return _linux_boot_identity(proc_root)
     return _darwin_boot_identity()
 
 
@@ -380,14 +409,17 @@ def _linux_boot_identity(proc_root: Path) -> str | None:
     return f"{boot}/{first_process}"
 
 
-def _darwin_boot_identity() -> str | None:
+def _darwin_boot_identity(
+    command: Sequence[str] = _BOOT_SESSION_COMMAND,
+    timeout_seconds: float = _BOOT_SESSION_TIMEOUT_SECONDS,
+) -> str | None:
     try:
         done = subprocess.run(
-            ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"],
+            command,
             capture_output=True,
             check=False,
             text=True,
-            timeout=5,
+            timeout=timeout_seconds,
         )
     except (OSError, subprocess.SubprocessError):
         return None

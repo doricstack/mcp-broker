@@ -5,15 +5,20 @@ processes is in test_runtime_reaper_identity_contract.py.
 """
 
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+from tests.support import signal_guard
 from tests.support.argparse_output import without_ansi
 from tests.support.upstream_processes import finished_pid, running_leader
 
 
 pytestmark = [pytest.mark.unit, pytest.mark.error_simulation]
 
+SOURCE_ROOT = Path(__file__).resolve().parents[2] / "src"
 # Above every kernel's pid limit, so nobody can hold such a number.
 NEVER_ISSUED = 400_000_000
 
@@ -140,12 +145,20 @@ def test_write_socket_metadata_persists_contract_fields(tmp_path: Path) -> None:
     from mcp_broker.runtime_reaper import RuntimePaths, write_socket_metadata
 
     paths = RuntimePaths.from_root(tmp_path / "runtime")
+    socket_path = paths.sockets_dir / "broker.sock"
     broker_pid = finished_pid()
 
     with running_leader() as holder:
         metadata_path = write_socket_metadata(
             paths,
             socket_name="broker.sock",
+            socket_path=socket_path,
+            pid=holder.pid,
+            broker_pid=broker_pid,
+        )
+        default_metadata_path = write_socket_metadata(
+            paths,
+            socket_name="default.sock",
             pid=holder.pid,
             broker_pid=broker_pid,
         )
@@ -158,10 +171,14 @@ def test_write_socket_metadata_persists_contract_fields(tmp_path: Path) -> None:
         "owner": "mcp-broker",
         "pid": holder.pid,
         "socket_name": "broker.sock",
+        "socket_path": str(socket_path),
         "start_time": started,
     }
     assert metadata_path == paths.socket_owner_dir / "broker.sock.json"
-    assert metadata_path.read_bytes() == f"{json.dumps(expected)}\n".encode()
+    assert metadata_path.read_bytes() == f"{json.dumps(expected, sort_keys=True)}\n".encode()
+    assert json.loads(default_metadata_path.read_text(encoding="utf-8"))["socket_path"] == str(
+        paths.sockets_dir / "default.sock"
+    )
 
 
 def test_runtime_paths_ensure_creates_full_layout(tmp_path: Path) -> None:
@@ -194,12 +211,44 @@ def test_format_report_orders_all_resource_categories() -> None:
         stale_pidfiles=("alpha", "zeta"),
         killed_orphans=("orphan-a", "orphan-b"),
         stale_sockets=("alpha.sock", "zeta.sock"),
+        skipped_sockets=("outside-a.sock", "outside-b.sock"),
         unproven_orphans=("kept-a", "kept-b"),
+        unreadable_records=("torn.json",),
     )
 
     assert format_report(report) == [
         "reaped stale pidfiles: alpha, zeta",
         "killed orphan process groups: orphan-a, orphan-b",
         "removed stale sockets: alpha.sock, zeta.sock",
+        "skipped socket records that name a socket outside the runtime: outside-a.sock, outside-b.sock",
         "left running, not proven to be the upstream's, record kept: kept-a, kept-b",
+        "left in place, cannot be read: torn.json",
     ]
+
+
+def test_runtime_reaper_module_entrypoint_executes_main(
+    tmp_path: Path,
+) -> None:
+    # A clean return and SystemExit(0) leave a process with the same status, so
+    # the interpreter that runs the module also prints how the module ended.
+    code = (
+        "import runpy\n"
+        "try:\n"
+        "    runpy.run_module('mcp_broker.runtime_reaper', run_name='__main__')\n"
+        "except SystemExit as ended:\n"
+        "    print(f'exit code {ended.code!r}')\n"
+    )
+
+    done = subprocess.run(
+        [sys.executable, "-c", code, "--runtime-root", str(tmp_path / "runtime")],
+        capture_output=True,
+        check=False,
+        text=True,
+        env={**os.environ, "PYTHONPATH": signal_guard.child_pythonpath(SOURCE_ROOT)},
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert done.stdout == (
+        "runtime reaper found no stale broker-owned resources\n"
+        "exit code 0\n"
+    )

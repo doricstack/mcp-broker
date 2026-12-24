@@ -770,6 +770,7 @@ def test_write_report_creates_parent_and_sorts_keys(tmp_path: Path) -> None:
         '    "survived": 1\n'
         "  },\n"
         '  "passed": 2,\n'
+        '  "pending_carveouts": [],\n'
         '  "score": 66.6667,\n'
         '  "total": 3\n'
         "}\n"
@@ -778,6 +779,7 @@ def test_write_report_creates_parent_and_sorts_keys(tmp_path: Path) -> None:
         "blocked_by_file",
         "counts",
         "passed",
+        "pending_carveouts",
         "score",
         "total",
     ]
@@ -881,10 +883,14 @@ def test_the_parser_documents_the_carveout_options(
 
 
 def _registry_for(digest: str, export: Path) -> Path:
-    export.write_text(
-        f"| `src/mcp_broker/sample.py` | `func` | equivalent | "
-        f"mutmut 3.7.0; SHA-256 `{digest}` | signed |\n",
-        encoding="utf-8",
+    export.write_bytes(
+        (
+            "| ID | File and lines | Reason class | Exact candidate | Advisor sign-off |\n"
+            "|---|---|---|---|---|\n"
+            f"| `src/mcp_broker/sample.py` | `func`, `func__mutmut_1`, `func__mutmut_2`, "
+            f"`func__mutmut_3`, `func__mutmut_4` | equivalent | "
+            f"mutmut 3.7.0; SHA-256 `{digest}` | Signed off by Navin B. Agrawal, 2026-11-25 |\n"
+        ).encode()
     )
     return export
 
@@ -959,6 +965,45 @@ def test_build_report_reports_a_registry_row_it_could_not_bind(tmp_path: Path) -
     assert report.excused_count == 0
     assert len(report.invalid_carveouts) == 1
     assert "sample.py" in report.invalid_carveouts[0]
+
+
+def test_a_pending_row_reaches_the_report_note_and_json(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The pending wiring is load-bearing: the report, the JSON and the note."""
+    root = tmp_path / "repo"
+    digest = _hashed_source(root)
+    mutants_dir = tmp_path / "mutants"
+    write_meta(mutants_dir / "src" / "mcp_broker" / "sample.py.meta", [0])
+    registry = _registry_for(digest, tmp_path / "carveouts.md")
+    registry.write_bytes(
+        registry.read_bytes()
+        .decode()
+        .replace("| Signed off by Navin B. Agrawal, 2026-11-25 |", "| PENDING review |")
+        .encode()
+    )
+
+    report = build_report(
+        mutants_dir, carveouts_path=registry, repo_root=root, fail_statuses=["survived"],
+    )
+
+    assert report.pending_carveouts == [
+        "src/mcp_broker/sample.py: 1 carve-out row(s) are pending independent "
+        "review and excuse nothing"
+    ]
+    assert report.excused_count == 0
+    assert report.invalid_carveouts == []
+    output_json = tmp_path / "report.json"
+    write_report(report, output_json)
+    assert json.loads(output_json.read_bytes().decode())["pending_carveouts"] == (
+        report.pending_carveouts
+    )
+
+    args = build_parser().parse_args(
+        ["--mutants-dir", str(mutants_dir), "--output-json", str(output_json)]
+    )
+    assert failure_exit_code(report, args) == 1
+    assert "Mutation gate note:" in capsys.readouterr().out
 
 
 def test_blocked_file_summary_keeps_counting_after_an_excused_mutant() -> None:

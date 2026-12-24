@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 import threading
 from typing import Any, Callable
 
+from mcp_broker.call_guard import check_call
 from mcp_broker.config import BrokerSettings, UpstreamConfig
 from mcp_broker.profiles import ToolExposureProfile
 from mcp_broker.tool_namespace import ToolNamespaceRouter
@@ -82,6 +83,13 @@ class BrokerCore:
                 message="tools/call arguments must be an object",
             )
         upstream, upstream_tool_name = self._resolve_call_route(advertised_name)
+        # Before the lock, so a slow guard does not hold up the upstream's queue.
+        check_call(
+            upstream,
+            upstream_tool_name,
+            arguments,
+            separator=self.settings.tool_namespace_separator,
+        )
         if upstream.serialize_calls:
             with self.call_locks.setdefault(upstream.name, threading.Lock()):
                 return self._call_resolved_tool(

@@ -157,12 +157,22 @@ An empty expected set - no changed module under the mutmut roots - is stated
 rather than passed over silently: the verdict still runs, and it passes only
 when the store finds nothing changed inside the contract's scope. A changed
 source that no slice names fails it as `uncovered`. A module whose run generates
-no mutant is recorded `empty` with the reason, and the verdict counts it
-separately. A survivor, a not-run status or a `no_tests` status fails the slice
-and the verdict.
+no mutant is recorded `empty` with the reason only when every source the run
+names declares no function - mutmut mutates functions and methods alone - and
+the run's log carries mutmut's stopping message. A module that declares a
+function and still produced no mutant fails the slice as not measured instead
+of passing as empty: either the tests selected for it never execute it, or its
+bodies hold nothing mutmut can mutate, and neither is evidence of an empty
+slice. A
+survivor, a not-run status or a `no_tests` status fails the slice and the
+verdict.
 
-`make mutation` and `make mutation-linux` are unchanged and remain the release
-path; the gate is an additional entry point over the same scoped measurement.
+`make mutation` is unchanged and remains the release path. `make
+mutation-linux` keeps its arguments and its scoped measurement, but a failed
+run whose mutants all produced empty maps and whose log carries mutmut's
+stopping message now settles as a zero-mutant report instead of a failure; any
+other failed run keeps its status. The gate is an additional entry point over
+the same scoped measurement.
 
 ## Public Repo Policy
 

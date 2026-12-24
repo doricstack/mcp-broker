@@ -27,6 +27,40 @@ profiles:
 
 Enable write paths only after a safe smoke probe and a human review of the exposed tools.
 
+## Call Guard
+
+An allowlist decides which upstreams a profile can reach. A `call_guard` decides about each call, for rules such as "only write to records we own". The daemon runs it, so it applies to every client and sees the resolved tool and arguments instead of the text a client started from.
+
+```yaml
+upstreams:
+  example-mutating:
+    call_guard:
+      command: ["/opt/guards/check-owner", "--strict"]
+      timeout_seconds: 10
+```
+
+`command` is a program and its arguments. The program path must be absolute, and no shell is involved. `$NAME` and `~` are expanded from the daemon's own environment. The `{runtime...}` values are refused, because another config layer could change one and swap the program. `timeout_seconds` is 1 to 60, 10 by default. The program gets one JSON object on stdin:
+
+```json
+{"upstream": "example-mutating", "tool": "update", "qualified_name": "example-mutating.update", "arguments": {"id": 7}, "profile": "codex"}
+```
+
+`profile` is `null` when the request names none. The arguments are the ones that will be sent, after any project injection.
+
+Exit code 0 allows the call. Any other exit code, a signal, a timeout, a program that cannot start or an exit status the broker could not read refuses it, and the caller gets a JSON-RPC error with up to 500 characters of the program's stderr. On a timeout the broker kills the program's whole process group. The broker logs neither the arguments nor that text.
+
+What to know before writing one:
+
+- It runs before every `tools/call`, direct or through `broker_call_tool`. An `auth_repair` tool call and the retry after it are each checked, so allow the repair tool if you configure one. The broker's own resend of an HTTP call after a transport failure is the same call and is not checked again.
+- Starting an upstream, `initialize`, `tools/list` and health checks are not checked. The broker does not forward resources or prompts.
+- It inherits only `PATH`, `HOME` and `LANG`. Read any credential it needs from its own file.
+- Request `_meta`, including fields listed in `forward_request_meta`, is not part of its input.
+- It adds its run time to each call. Calls run their guards side by side, outside the `serialize_calls` lock; only the checks around an auth repair run inside it. Raise a client's own tool timeout by the guard's timeout.
+- With `serialize_calls`, an allowed call can wait in the queue, so whatever the guard looked up may have changed by the time the call is sent. The broker does not ask again after the wait: a second run would hold the lock for up to the guard's timeout on every call, and a smaller gap would remain. If ownership can change that fast, enforce it in the upstream too.
+- It covers one upstream entry. A second entry for the same server needs its own guard.
+
+A changed guard applies after the daemon restarts, like the rest of the config.
+
 ## OAuth State
 
 OAuth-backed upstreams should store token state under the runtime root, not in the repo.

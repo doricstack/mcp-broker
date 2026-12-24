@@ -7,8 +7,10 @@ import os
 from pathlib import Path
 import select
 import shutil
+import socket
 import subprocess
 import sys
+import threading
 import time
 from uuid import uuid4
 
@@ -17,6 +19,7 @@ import yaml
 
 from mcp_broker.config import BrokerConfig
 from mcp_broker.daemon import BrokerDaemon
+from mcp_broker.schema import DEFAULT_SOCKET_MAX_RESPONSE_BYTES
 
 
 pytestmark = pytest.mark.e2e
@@ -557,3 +560,372 @@ def test_rust_client_cold_start_faster_than_python_client(
     assert rust_median_ms < py_median_ms, (
         f"Expected Rust client ({rust_median_ms:.2f}ms) faster than Python ({py_median_ms:.2f}ms)"
     )
+
+
+def test_rust_client_matches_daemon_response_size_ceiling(
+    rust_client_bin: Path,
+) -> None:
+    """Rust MAX_FRAME_BYTES agrees with DEFAULT_SOCKET_MAX_RESPONSE_BYTES (32 MiB)."""
+    assert DEFAULT_SOCKET_MAX_RESPONSE_BYTES == 33_554_432
+    prefix = b'{"jsonrpc":"2.0","id":"big","result":{"blob":"'
+    suffix = b'"}}\n'
+    exact_payload = (
+        prefix
+        + b"x" * (DEFAULT_SOCKET_MAX_RESPONSE_BYTES - len(prefix) - len(suffix))
+        + suffix
+    )
+    assert len(exact_payload) == DEFAULT_SOCKET_MAX_RESPONSE_BYTES
+    over_payload = (
+        prefix
+        + b"x" * (DEFAULT_SOCKET_MAX_RESPONSE_BYTES - len(prefix) - len(suffix) + 1)
+        + suffix
+    )
+    assert len(over_payload) == DEFAULT_SOCKET_MAX_RESPONSE_BYTES + 1
+
+    request = b'{"jsonrpc":"2.0","id":"big","method":"tools/call"}\n'
+
+    def run_against_peer(peer_response: bytes) -> subprocess.CompletedProcess[bytes]:
+        socket_path = _short_socket_path("mb-rust-limit")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(socket_path))
+            listener.listen(1)
+
+            def serve() -> None:
+                conn, _ = listener.accept()
+                with conn:
+                    conn.recv(4096)
+                    try:
+                        conn.sendall(peer_response)
+                    except OSError:
+                        return
+
+            thread = threading.Thread(target=serve, daemon=True)
+            thread.start()
+            try:
+                return subprocess.run(
+                    [str(rust_client_bin), "--socket-path", str(socket_path)],
+                    input=request,
+                    capture_output=True,
+                    check=False,
+                    timeout=30,
+                )
+            finally:
+                thread.join(timeout=5)
+                socket_path.unlink(missing_ok=True)
+
+    exact_run = run_against_peer(exact_payload)
+    assert exact_run.returncode == 0, exact_run.stderr.decode("utf-8", errors="replace")
+    assert exact_run.stderr == b""
+    assert exact_run.stdout == exact_payload
+
+    over_run = run_against_peer(over_payload)
+    assert over_run.returncode == 1
+    assert over_run.stdout == b""
+    assert "Broker response exceeds message size limit" in over_run.stderr.decode("utf-8")
+
+
+def test_rust_client_drops_unterminated_tail_and_reports_early_close(
+    rust_client_bin: Path,
+) -> None:
+    socket_path = _short_socket_path("mb-rust-eof")
+    request = b'{"jsonrpc":"2.0","id":"cut","method":"initialize"}\n'
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(socket_path))
+        listener.listen(1)
+
+        def serve() -> None:
+            conn, _ = listener.accept()
+            with conn:
+                conn.recv(4096)
+                conn.sendall(b'{"jsonrpc":"2.0","id":"cut","result":')
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        try:
+            run = subprocess.run(
+                [str(rust_client_bin), "--socket-path", str(socket_path)],
+                input=request,
+                capture_output=True,
+                check=False,
+                timeout=15,
+            )
+        finally:
+            thread.join(timeout=5)
+            socket_path.unlink(missing_ok=True)
+
+    assert run.returncode == 0
+    assert run.stderr == b""
+    assert run.stdout.count(b"\n") == 1
+    assert json.loads(run.stdout) == {
+        "jsonrpc": "2.0",
+        "id": "cut",
+        "error": {
+            "code": -32000,
+            "message": "Broker closed before returning a response",
+        },
+    }
+
+
+def test_rust_client_sync_framing_coalesced_open_tail_and_exact_cap_with_trailing(
+    rust_client_bin: Path,
+) -> None:
+    """Synchronous forward_payload stops at the first newline without merging,
+    stalling on an open socket tail, or counting trailing bytes against 32 MiB."""
+    request = b'{"jsonrpc":"2.0","id":"f1","method":"initialize"}\n'
+
+    # 1. Two coalesced complete frames -> only the first frame is emitted.
+    first_frame = b'{"jsonrpc":"2.0","id":"f1","result":{"seq":1}}\n'
+    second_frame = b'{"jsonrpc":"2.0","id":"f2","result":{"seq":2}}\n'
+    socket_path = _short_socket_path("mb-rust-coal")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(socket_path))
+        listener.listen(1)
+
+        def serve_coalesced() -> None:
+            conn, _ = listener.accept()
+            with conn:
+                conn.recv(4096)
+                conn.sendall(first_frame + second_frame)
+
+        t = threading.Thread(target=serve_coalesced, daemon=True)
+        t.start()
+        try:
+            run = subprocess.run(
+                [str(rust_client_bin), "--socket-path", str(socket_path)],
+                input=request,
+                capture_output=True,
+                check=False,
+                timeout=10,
+            )
+        finally:
+            t.join(timeout=5)
+            socket_path.unlink(missing_ok=True)
+    assert run.returncode == 0, run.stderr.decode("utf-8", errors="replace")
+    assert run.stdout == first_frame
+
+    # 2. Complete frame + partial second frame on an OPEN socket -> returns immediately.
+    socket_path = _short_socket_path("mb-rust-open")
+    release_peer = threading.Event()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(socket_path))
+        listener.listen(1)
+
+        def serve_open_tail() -> None:
+            conn, _ = listener.accept()
+            with conn:
+                conn.recv(4096)
+                conn.sendall(first_frame + b'{"jsonrpc":"2.0","id":"f2","partial')
+                release_peer.wait(timeout=10)
+
+        t = threading.Thread(target=serve_open_tail, daemon=True)
+        t.start()
+        try:
+            run = subprocess.run(
+                [str(rust_client_bin), "--socket-path", str(socket_path)],
+                input=request,
+                capture_output=True,
+                check=False,
+                timeout=5,
+            )
+        finally:
+            release_peer.set()
+            t.join(timeout=5)
+            socket_path.unlink(missing_ok=True)
+    assert run.returncode == 0, run.stderr.decode("utf-8", errors="replace")
+    assert run.stdout == first_frame
+
+    # 3. Exact 32 MiB frame followed by trailing bytes -> accepted without the tail.
+    prefix = b'{"jsonrpc":"2.0","id":"f1","result":{"blob":"'
+    suffix = b'"}}\n'
+    exact_payload = (
+        prefix
+        + b"x" * (DEFAULT_SOCKET_MAX_RESPONSE_BYTES - len(prefix) - len(suffix))
+        + suffix
+    )
+    assert len(exact_payload) == DEFAULT_SOCKET_MAX_RESPONSE_BYTES
+    socket_path = _short_socket_path("mb-rust-ex-tail")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(socket_path))
+        listener.listen(1)
+
+        def serve_exact_plus_trailing() -> None:
+            conn, _ = listener.accept()
+            with conn:
+                conn.recv(4096)
+                try:
+                    conn.sendall(exact_payload + b"trailing-bytes\n")
+                except OSError:
+                    return
+
+        t = threading.Thread(target=serve_exact_plus_trailing, daemon=True)
+        t.start()
+        try:
+            run = subprocess.run(
+                [str(rust_client_bin), "--socket-path", str(socket_path)],
+                input=request,
+                capture_output=True,
+                check=False,
+                timeout=30,
+            )
+        finally:
+            t.join(timeout=5)
+            socket_path.unlink(missing_ok=True)
+    assert run.returncode == 0, run.stderr.decode("utf-8", errors="replace")
+    assert run.stderr == b""
+    assert run.stdout == exact_payload
+
+
+def test_rust_client_multiplexed_preserves_32600_on_oversized_request(
+    rust_client_bin: Path,
+    tmp_path: Path,
+) -> None:
+    """In multiplexed mode, daemon -32600 errors with id:null are preserved verbatim."""
+    from mcp_broker.config import BrokerSettings, RuntimeConfig
+
+    socket_path = _short_socket_path("mb-rust-mux-32600")
+    config = BrokerConfig(
+        runtime=RuntimeConfig.from_mapping(
+            {
+                "root": str(tmp_path / "runtime"),
+                "socket_path": str(socket_path),
+            }
+        ),
+        broker=BrokerSettings(socket_max_request_bytes=512),
+        upstreams={},
+    )
+    daemon = BrokerDaemon(
+        runtime_root=config.runtime.root,
+        socket_path=socket_path,
+        broker_config=config,
+    )
+    daemon.start()
+    try:
+        payloads = (
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": "init",
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {"elicitation": {"form": {}}},
+                    },
+                }
+            ).encode("utf-8")
+            + b"\n"
+            + json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": "big-call",
+                    "method": "tools/call",
+                    "params": {"name": "sample.echo", "arguments": {"blob": "x" * 1024}},
+                }
+            ).encode("utf-8")
+            + b"\n"
+        )
+        run = subprocess.run(
+            [str(rust_client_bin), "--socket-path", str(socket_path)],
+            input=payloads,
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+    finally:
+        daemon.stop()
+        socket_path.unlink(missing_ok=True)
+
+    assert run.returncode == 0, run.stderr.decode("utf-8", errors="replace")
+    assert run.stderr == b""
+    responses = [json.loads(line) for line in run.stdout.decode("utf-8").splitlines()]
+    assert len(responses) == 2
+    assert responses[0]["id"] == "init"
+    assert responses[1] == {
+        "jsonrpc": "2.0",
+        "id": None,
+        "error": {"code": -32600, "message": "Request exceeds 512 bytes"},
+    }
+
+
+def test_rust_client_multiplexed_bounds_and_unterminated_tail(
+    rust_client_bin: Path,
+) -> None:
+    """Multiplexed mode accepts exact 32 MiB + trailing, rejects 32 MiB + 1,
+    and turns an unterminated EOF tail into a clean -32000 response."""
+    init_req = (
+        b'{"jsonrpc":"2.0","id":"init","method":"initialize",'
+        b'"params":{"capabilities":{"elicitation":{"form":{}}}}}\n'
+    )
+    init_resp = b'{"jsonrpc":"2.0","id":"init","result":{}}\n'
+    call_req = b'{"jsonrpc":"2.0","id":"mux","method":"tools/call","params":{}}\n'
+
+    prefix = b'{"jsonrpc":"2.0","id":"mux","result":{"blob":"'
+    suffix = b'"}}\n'
+    exact_payload = (
+        prefix
+        + b"x" * (DEFAULT_SOCKET_MAX_RESPONSE_BYTES - len(prefix) - len(suffix))
+        + suffix
+    )
+    over_payload = (
+        prefix
+        + b"x" * (DEFAULT_SOCKET_MAX_RESPONSE_BYTES - len(prefix) - len(suffix) + 1)
+        + suffix
+    )
+
+    def run_mux_peer(tool_response: bytes) -> subprocess.CompletedProcess[bytes]:
+        socket_path = _short_socket_path("mb-rust-mux-bnd")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(socket_path))
+            listener.listen(2)
+
+            def serve() -> None:
+                for idx in range(2):
+                    conn, _ = listener.accept()
+                    with conn:
+                        conn.recv(4096)
+                        try:
+                            conn.sendall(init_resp if idx == 0 else tool_response)
+                        except OSError:
+                            return
+
+            t = threading.Thread(target=serve, daemon=True)
+            t.start()
+            try:
+                return subprocess.run(
+                    [str(rust_client_bin), "--socket-path", str(socket_path)],
+                    input=init_req + call_req,
+                    capture_output=True,
+                    check=False,
+                    timeout=30,
+                )
+            finally:
+                t.join(timeout=5)
+                socket_path.unlink(missing_ok=True)
+
+    # 1. Exact 32 MiB frame + trailing bytes -> accepted cleanly.
+    exact_run = run_mux_peer(exact_payload + b"trailing-bytes\n")
+    assert exact_run.returncode == 0, exact_run.stderr.decode("utf-8", errors="replace")
+    assert exact_run.stderr == b""
+    assert exact_run.stdout == init_resp + exact_payload
+
+    # 2. 32 MiB + 1 frame -> rejected with -32000 limit error.
+    over_run = run_mux_peer(over_payload)
+    assert over_run.returncode == 0, over_run.stderr.decode("utf-8", errors="replace")
+    over_lines = [json.loads(line) for line in over_run.stdout.decode("utf-8").splitlines()]
+    assert len(over_lines) == 2
+    assert over_lines[1]["id"] == "mux"
+    assert over_lines[1]["error"]["code"] == -32000
+    assert "Broker response exceeds message size limit" in over_lines[1]["error"]["message"]
+
+    # 3. Unterminated tail before EOF -> dropped, replaced with -32000 early close error.
+    tail_run = run_mux_peer(b'{"jsonrpc":"2.0","id":"mux","result":')
+    assert tail_run.returncode == 0, tail_run.stderr.decode("utf-8", errors="replace")
+    assert tail_run.stdout.count(b"\n") == 2
+    tail_lines = [json.loads(line) for line in tail_run.stdout.decode("utf-8").splitlines()]
+    assert tail_lines[1] == {
+        "jsonrpc": "2.0",
+        "id": "mux",
+        "error": {
+            "code": -32000,
+            "message": "Broker transport failed: Broker closed before returning a response",
+        },
+    }

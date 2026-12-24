@@ -64,17 +64,22 @@ def _registry(root: Path, rows: list[str]) -> Path:
     return path
 
 
-def _row(path: str, callables: str, reason: str, digest: str) -> str:
+def _row(path: str, callables: str, reason: str, digest: str, mutant: str | None = None) -> str:
+    """A registry row. A row excuses only the mutant it names, so `mutant` is
+    the id the engine exports, written beside the callable."""
+    named = f"{callables}, `{mutant}`" if mutant else callables
     return (
-        f"| `{path}` | {callables}: the `\"utf-8\"` literals | {reason} | "
-        f"mutmut 3.7.0; SHA-256 `{digest}` | signed off |\n"
+        f"| `{path}` | {named}: the encoding literal | {reason} | "
+        f"mutmut 3.7.0; SHA-256 `{digest}` | Signed off by Navin B. Agrawal, 2026-11-25 |\n"
     )
 
 
 def test_a_registered_equivalent_survivor_no_longer_blocks(tmp_path: Path):
     digest = _source(tmp_path, "src/mcp_broker/break_glass.py", "x = 1\n")
     registry = _registry(
-        tmp_path, [_row("src/mcp_broker/break_glass.py", "`_read_json`", "equivalent", digest)]
+        tmp_path,
+        [_row("src/mcp_broker/break_glass.py", "`_read_json`", "equivalent", digest,
+              "_read_json__mutmut_7")],
     )
     mutants = _mutants_dir(
         tmp_path,
@@ -97,7 +102,9 @@ def test_a_registered_equivalent_survivor_no_longer_blocks(tmp_path: Path):
 def test_an_unregistered_survivor_still_blocks(tmp_path: Path):
     digest = _source(tmp_path, "src/mcp_broker/break_glass.py", "x = 1\n")
     registry = _registry(
-        tmp_path, [_row("src/mcp_broker/break_glass.py", "`_read_json`", "equivalent", digest)]
+        tmp_path,
+        [_row("src/mcp_broker/break_glass.py", "`_read_json`", "equivalent", digest,
+              "_read_json__mutmut_7")],
     )
     mutants = _mutants_dir(
         tmp_path,
@@ -196,7 +203,9 @@ def _args(output_json: Path, **overrides):
 def test_the_gate_passes_when_every_survivor_is_registered(tmp_path: Path):
     digest = _source(tmp_path, "src/mcp_broker/break_glass.py", "x = 1\n")
     registry = _registry(
-        tmp_path, [_row("src/mcp_broker/break_glass.py", "`_read_json`", "equivalent", digest)]
+        tmp_path,
+        [_row("src/mcp_broker/break_glass.py", "`_read_json`", "equivalent", digest,
+              "_read_json__mutmut_7")],
     )
     mutants = _mutants_dir(
         tmp_path,
@@ -216,7 +225,9 @@ def test_the_gate_passes_when_every_survivor_is_registered(tmp_path: Path):
 def test_the_gate_still_fails_on_one_unregistered_survivor(tmp_path: Path):
     digest = _source(tmp_path, "src/mcp_broker/break_glass.py", "x = 1\n")
     registry = _registry(
-        tmp_path, [_row("src/mcp_broker/break_glass.py", "`_read_json`", "equivalent", digest)]
+        tmp_path,
+        [_row("src/mcp_broker/break_glass.py", "`_read_json`", "equivalent", digest,
+              "_read_json__mutmut_7")],
     )
     mutants = _mutants_dir(
         tmp_path,

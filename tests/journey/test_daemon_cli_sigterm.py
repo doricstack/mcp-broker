@@ -32,6 +32,7 @@ def test_sigterm_ends_a_serving_cli_with_a_clean_exit_and_a_stopped_daemon(
     # Never started: it only names the paths the served daemon writes.
     paths = BrokerDaemon(runtime_root=directory / "runtime", socket_path=directory / "broker.sock")
     unhandled: list[int] = []
+    while_serving: list[object] = []
 
     def signal_once_serving() -> str:
         answered = "no health answer"
@@ -43,6 +44,7 @@ def test_sigterm_ends_a_serving_cli_with_a_clean_exit_and_a_stopped_daemon(
                 time.sleep(0.02)
                 continue
             answered = "health answered"
+            while_serving.append(signal.getsignal(signal.SIGCHLD))
             break
         # Sent either way, so a daemon that never answered does not serve forever.
         os.kill(os.getpid(), signal.SIGTERM)
@@ -50,6 +52,8 @@ def test_sigterm_ends_a_serving_cli_with_a_clean_exit_and_a_stopped_daemon(
 
     # Catches the signal if it lands outside the serve, instead of ending the run.
     previous = signal.signal(signal.SIGTERM, lambda number, _frame: unhandled.append(number))
+    # Serving needs child statuses, so it undoes an inherited "ignore" for its own time.
+    previous_children = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
     sender, outcome = started(signal_once_serving)
     try:
         with pytest.raises(SystemExit) as left:
@@ -63,7 +67,10 @@ def test_sigterm_ends_a_serving_cli_with_a_clean_exit_and_a_stopped_daemon(
     finally:
         sender.join(timeout=20)
         signal.signal(signal.SIGTERM, previous)
+        children_after = signal.signal(signal.SIGCHLD, previous_children)
 
+    assert while_serving == [signal.SIG_DFL]
+    assert children_after == signal.SIG_IGN
     assert left.value.code == 0
     assert outcome == ["health answered"]
     assert unhandled == []

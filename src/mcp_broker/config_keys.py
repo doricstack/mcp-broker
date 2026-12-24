@@ -100,6 +100,7 @@ UPSTREAM_KEYS = frozenset(
         "resources",
         "auth_repair",
         "auth_probe",
+        "call_guard",
         "smoke",
     }
 )

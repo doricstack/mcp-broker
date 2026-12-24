@@ -1,5 +1,6 @@
 """How the reaper tells who holds a number: probes and start times, run for real."""
 
+import inspect
 import os
 import shutil
 import subprocess
@@ -198,3 +199,101 @@ def test_recorded_identity_accepts_only_nonempty_strings(
 ) -> None:
     assert runtime_reaper._recorded_identity(metadata, "start_time") == expected
     assert runtime_reaper._recorded_identity(metadata, "absent") is None
+
+
+def test_same_start_time_treats_legacy_unprefixed_zone_as_compatible() -> None:
+    assert runtime_reaper._same_start_time(
+        "Fri Sep 18 10:25:52 2026", "utc:Fri Sep 18 14:25:52 2026"
+    )
+    assert not runtime_reaper._same_start_time(
+        "utc:Fri Sep 18 10:25:52 2026", "utc:Fri Sep 18 14:25:52 2026"
+    )
+
+
+def test_boot_identity_dispatches_to_linux_reader(tmp_path: Path) -> None:
+    boot_file = tmp_path / "sys" / "kernel" / "random" / "boot_id"
+    boot_file.parent.mkdir(parents=True)
+    boot_file.write_text("boot-uuid\n", encoding="utf-8")
+    init_stat = tmp_path / "1" / "stat"
+    init_stat.parent.mkdir(parents=True)
+    init_stat.write_text(
+        "1 (init) S 0 1 1 0 -1 4194560 100 0 0 0 1 2 3 4 20 0 1 0 42 1\n",
+        encoding="utf-8",
+    )
+
+    assert runtime_reaper.boot_identity("linux", tmp_path) == "boot-uuid/42"
+
+
+def test_boot_identity_asks_the_platform_it_runs_on() -> None:
+    expected = (
+        runtime_reaper._linux_boot_identity(Path("/proc"))
+        if sys.platform == "linux"
+        else runtime_reaper._darwin_boot_identity()
+    )
+
+    assert expected is not None
+    assert runtime_reaper.boot_identity() == expected
+
+
+@pytest.mark.parametrize(
+    ("boot_text", "stat_text"),
+    [
+        (None, "1 (init) S 0 1 1 0 -1 4194560 100 0 0 0 1 2 3 4 20 0 1 0 42 1\n"),
+        ("   \n", "1 (init) S 0 1 1 0 -1 4194560 100 0 0 0 1 2 3 4 20 0 1 0 42 1\n"),
+        ("boot-uuid\n", None),
+    ],
+    ids=["missing-boot-id", "blank-boot-id", "missing-init-stat"],
+)
+def test_linux_boot_identity_returns_none_when_proc_files_are_missing_or_blank(
+    tmp_path: Path, boot_text: str | None, stat_text: str | None
+) -> None:
+    if boot_text is not None:
+        boot_file = tmp_path / "sys" / "kernel" / "random" / "boot_id"
+        boot_file.parent.mkdir(parents=True)
+        boot_file.write_text(boot_text, encoding="utf-8")
+    if stat_text is not None:
+        init_stat = tmp_path / "1" / "stat"
+        init_stat.parent.mkdir(parents=True)
+        init_stat.write_text(stat_text, encoding="utf-8")
+
+    assert runtime_reaper._linux_boot_identity(tmp_path) is None
+
+
+def test_darwin_boot_identity_asks_sysctl_for_the_boot_session_within_five_seconds() -> None:
+    defaults = inspect.signature(runtime_reaper._darwin_boot_identity).parameters
+    command = defaults["command"].default
+    limit = defaults["timeout_seconds"].default
+
+    assert command == ("/usr/sbin/sysctl", "-n", "kern.bootsessionuuid")
+    assert type(limit) is int and limit == 5
+    if sys.platform != "darwin":
+        # No other kernel names a boot session that way.
+        assert runtime_reaper.boot_identity("darwin") is None
+        return
+    listed = subprocess.run(command, capture_output=True, check=True, text=True).stdout
+    assert listed.strip()
+    assert runtime_reaper.boot_identity("darwin") == listed.strip()
+
+
+def test_darwin_boot_identity_strips_what_the_command_prints() -> None:
+    printed = ("/bin/echo", "  BOOT-UUID-1234  ")
+
+    assert runtime_reaper._darwin_boot_identity(printed) == "BOOT-UUID-1234"
+
+
+@pytest.mark.parametrize(
+    ("command", "timeout_seconds"),
+    [
+        (("/no/such/directory/sysctl",), 5),
+        # It has printed by the time the limit ends it.
+        (("/bin/sh", "-c", "echo STALE-UUID; exec sleep 3"), 0.5),
+        (("/bin/sh", "-c", "echo STALE-UUID; exit 1"), 5),
+        (("/bin/sh", "-c", "echo STALE-UUID; exit 2"), 5),
+        (("/bin/sh", "-c", "echo '   '"), 5),
+    ],
+    ids=["sysctl-missing", "sysctl-timeout", "sysctl-rc-1", "sysctl-rc-2", "sysctl-blank"],
+)
+def test_darwin_boot_identity_returns_none_on_sysctl_failure(
+    command: tuple[str, ...], timeout_seconds: float
+) -> None:
+    assert runtime_reaper._darwin_boot_identity(command, timeout_seconds) is None

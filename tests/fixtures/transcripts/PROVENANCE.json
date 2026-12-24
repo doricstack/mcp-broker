@@ -1,0 +1,19 @@
+{
+  "files": {
+    "direct_session.jsonl": {
+      "kind": "recorded",
+      "source": "A Claude Code CLI session transcript of 2026-11-02, 29 records excerpted, ids pseudonymized and free text replaced by placeholders. See README.md for the exact scrubbing and the scan results."
+    },
+    "program_session.jsonl": {
+      "kind": "recorded",
+      "source": "A Codex CLI rollout of 2026-11-16, 37 records excerpted, ids pseudonymized and free text replaced by placeholders. See README.md for the exact scrubbing and the scan results."
+    },
+    "expected.json": {
+      "kind": "synthetic",
+      "source": "Counts computed by a one-off script that is neither the meter nor the contract test; the arithmetic is written out in README.md."
+    },
+    "README.md": {
+      "kind": "synthetic"
+    }
+  }
+}

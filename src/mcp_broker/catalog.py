@@ -199,6 +199,8 @@ class BrokerCatalogFacade:
                 ),
                 "transport": upstream.transport,
             }
+            if upstream.call_guard is not None:
+                upstreams[upstream_name]["call_guard"] = True
         return upstreams
 
     def _status_exposes_upstream(self, upstream_name: str, upstream: UpstreamConfig) -> bool:

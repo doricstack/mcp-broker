@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from mcp_broker.mutation_carveouts import excusable_survivors, parse_registry
+from mcp_broker.mutation_carveouts import excusable_survivors, parse_registry, pending_rows
 
 
 STATUS_BY_EXIT_CODE = {
@@ -63,6 +63,9 @@ class MutationReport:
     # Both are reported: a pass that hides what it excused is not a pass.
     excused_count: int = 0
     invalid_carveouts: list[str] = field(default_factory=list)
+    # Rows with no verdict yet. They excuse nothing, so they fail nothing; they
+    # are reported so a registry that is only pending rows reads as such.
+    pending_carveouts: list[str] = field(default_factory=list)
     # Excused mutants by status, so blocking_counts can net them out per status
     # rather than assuming they were all survivors.
     excused_by_status: dict[str, int] = field(default_factory=dict)
@@ -231,11 +234,13 @@ def build_report(
     # the recorded hash against, so the safe answer is to excuse nothing.
     excused: set[str] = set()
     invalid_carveouts: list[str] = []
+    pending_carveouts: list[str] = []
     if carveouts_path is not None and repo_root is not None:
         rows = parse_registry(carveouts_path)
         excused, invalid_carveouts = excusable_survivors(
             results, rows, repo_root=repo_root
         )
+        pending_carveouts = pending_rows(rows)
 
     excused_by_status: dict[str, int] = {}
     for _source_path, mutant_name, status in results:
@@ -257,6 +262,7 @@ def build_report(
         missing_selected_mutants=missing_selected_mutants,
         excused_count=len(excused),
         invalid_carveouts=invalid_carveouts,
+        pending_carveouts=pending_carveouts,
         excused_by_status=excused_by_status,
     )
 
@@ -272,6 +278,7 @@ def write_report(report: MutationReport, output_json: Path) -> None:
                     "passed": report.passed,
                     "score": report.score,
                     "blocked_by_file": report.blocked_by_file,
+                    "pending_carveouts": report.pending_carveouts,
                 },
                 indent=2,
                 sort_keys=True,
@@ -316,6 +323,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def failure_exit_code(report: MutationReport, args: argparse.Namespace) -> int | None:
+    for pending in report.pending_carveouts:
+        write_line(f"Mutation gate note: {pending}.")
     # A carve-out bound to a hash the file no longer has cannot be applied. That
     # is a stale registry, not a pass: the recorded review was of different code.
     if report.invalid_carveouts:

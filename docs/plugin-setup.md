@@ -64,7 +64,9 @@ make service-plan SERVICE_PLAN_PLATFORM=windows MCP_BROKER_DAEMON_COMMAND="$(com
 The service plan prints target paths, render paths, environment, and daemon
 command for LaunchAgent, systemd user service, or Windows Scheduled Task setup.
 It is non-mutating and reports `would_mutate=false`; use the platform-specific
-apply flag only after reviewing the plan.
+apply flag only after reviewing the plan. The Windows plan renders a Scheduled
+Task, but Windows startup is unsupported until the daemon's lock has a Windows
+path: the daemon is POSIX only.
 
 The plugin defaults to `PLUGIN_CLIENT=codex`. Override it only when the target
 client profile exists in the active broker config:

@@ -60,14 +60,16 @@ class BrokerDaemonStatusMixin:
         response: dict[str, object] | None,
     ) -> None:
         status = "notification" if response is None else "error" if "error" in response else "ok"
-        self._requests_total += 1
-        if status == "error":
-            self._request_errors_total += 1
-        self._last_request_method = method if isinstance(method, str) else None
-        self._last_request_status = status
+        method_name = method if isinstance(method, str) else None
+        with self._status_snapshot_lock:
+            self._requests_total += 1
+            if status == "error":
+                self._request_errors_total += 1
+            self._last_request_method = method_name
+            self._last_request_status = status
         self._write_log(
             "request.handled",
-            method=self._last_request_method,
+            method=method_name,
             request_id=request_id if isinstance(request_id, str | int | float | bool) else None,
             status=status,
         )
@@ -114,11 +116,7 @@ class BrokerDaemonStatusMixin:
         snapshot = {
             "break_glass": break_glass_status,
             "identity": identity,
-            "last_request_method": self._last_request_method,
-            "last_request_status": self._last_request_status,
             "pid": os.getpid(),
-            "request_errors_total": self._request_errors_total,
-            "requests_total": self._requests_total,
             "socket_path": str(self.socket_path),
             "started_at": self._started_at,
             "status": effective_status,
@@ -128,6 +126,14 @@ class BrokerDaemonStatusMixin:
         path = self.status_snapshot_path
         path.parent.mkdir(parents=True, exist_ok=True)
         with self._status_snapshot_lock:
+            # Read here, not above: looking at the upstreams takes time, and a request that
+            # started first may get here last. Its file must still hold the newest counts.
+            snapshot |= {
+                "last_request_method": self._last_request_method,
+                "last_request_status": self._last_request_status,
+                "request_errors_total": self._request_errors_total,
+                "requests_total": self._requests_total,
+            }
             tmp_path = path.with_name(f"{path.name}.{threading.get_ident()}.tmp")
             tmp_path.write_text(json.dumps(snapshot, sort_keys=True), encoding="utf-8")
             tmp_path.replace(path)

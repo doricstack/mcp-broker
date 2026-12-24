@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import asdict, dataclass
 import fcntl
-from functools import partial
 import json
 import os
 from pathlib import Path
 import socket
+import stat
+import tempfile
 import threading
 import time
 from typing import Callable, Sequence
@@ -118,11 +120,16 @@ class BrokerDaemon(
         self._upstream_call_locks: dict[str, threading.Lock] = {}
         self._cleanup_lock = threading.Lock()
         self._cleanup_done = False
+        self._cleanup_error: Exception | None = None
         self._lock_handle: int | None = None
         self._log_lock = threading.Lock()
         self._status_snapshot_lock = threading.Lock()
         self._stop_logged = False
         self._started_at: str | None = None
+        # The device and inode of the socket file this daemon bound. Cleanup
+        # removes the path only while it still names this file: a listener or
+        # a plain file that replaced it belongs to somebody else.
+        self._socket_identity: tuple[int, int] | None = None
         broker_settings = self.broker_config.broker if self.broker_config is not None else None
         self._socket_read_timeout_seconds = (
             broker_settings.socket_read_timeout_seconds
@@ -171,6 +178,7 @@ class BrokerDaemon(
         self._janitor_stop.clear()
         self._cleanup_done = False
         self._stop_logged = False
+        self._socket_identity = None
         with self._stdio_upstreams_lock:
             self._upstreams_shutdown = False
 
@@ -189,12 +197,12 @@ class BrokerDaemon(
         janitor = threading.Thread(
             target=self._idle_janitor_loop, name="mcp-broker-janitor", daemon=True
         )
-        self._start_thread(janitor)
         self._janitor_thread = janitor
+        self._start_thread(janitor)
         # Last, so a failed start never leaves a thread accepting connections.
         thread = threading.Thread(target=self._serve_loop, name="mcp-broker-daemon")
-        self._start_thread(thread)
         self._thread = thread
+        self._start_thread(thread)
 
     def _start_thread(self, thread: threading.Thread) -> None:
         thread.start()
@@ -202,13 +210,18 @@ class BrokerDaemon(
     def _listen_and_announce(self) -> None:
         self._started_at = _utc_timestamp()
         self.socket_path.parent.mkdir(parents=True, exist_ok=True)
-        self.socket_path.unlink(missing_ok=True)
+        self._remove_stale_socket_before_bind()
         self._server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._server.bind(str(self.socket_path))
+        # Record the identity as soon as the file exists, so a listen() that
+        # fails still gets the bound file removed by the rollback.
+        bound = self._bound_socket()
+        self._socket_identity = (bound.st_dev, bound.st_ino) if bound is not None else None
         self._server.listen()
         write_socket_metadata(
             self._paths,
             socket_name=self.socket_path.name,
+            socket_path=self.socket_path,
             pid=os.getpid(),
             broker_pid=os.getpid(),
         )
@@ -226,23 +239,47 @@ class BrokerDaemon(
         return self._stop_requested.is_set()
 
     def _abandon_start(self) -> None:
+        """Undo a start() that did not finish, in the order the threads need.
+
+        The serve thread must end before the listener closes: on Linux close()
+        leaves a thread blocked in accept(), and that thread would outlive the
+        rollback and act on a later listener. Each step is its own attempt,
+        because one failure here must not strand the others or leave the lock
+        held.
+        """
         self._stop_requested.set()
         self._janitor_stop.set()
+        thread, self._thread = self._thread, None
+        if thread is not None:
+            if thread.is_alive():
+                self._wake_server()
+            # A thread whose start() the OS refused was never started, and
+            # joining one raises; that must not stop the listener closing below.
+            with contextlib.suppress(RuntimeError):
+                thread.join(timeout=5)
         janitor, self._janitor_thread = self._janitor_thread, None
         if janitor is not None:
-            janitor.join(timeout=5)
-        server, self._server = self._server, None
-        try:
-            if server is not None:
-                server.close()
-                self.socket_path.unlink(missing_ok=True)
-                # Anything but a file there is not ours, and may be why start failed.
-                if self._socket_owner_file.is_file():
-                    self._socket_owner_file.unlink()
-                if self.status_snapshot_path.is_file():
-                    self._write_status_snapshot("stopped")
-        finally:
-            self._release_lock()
+            with contextlib.suppress(RuntimeError):
+                janitor.join(timeout=5)
+        steps: list[Callable[[], object]] = []
+        if self._server is not None:
+            steps += [
+                self._close_server,
+                self._unlink_own_socket,
+                self._remove_own_socket_metadata_if_file,
+                self._mark_status_stopped_if_file,
+            ]
+        steps.append(self._release_lock)
+        run_all(steps)
+
+    def _remove_own_socket_metadata_if_file(self) -> None:
+        # Anything but a file there is not ours, and may be why start failed.
+        if self._socket_owner_file.is_file():
+            self._remove_socket_metadata()
+
+    def _mark_status_stopped_if_file(self) -> None:
+        if self.status_snapshot_path.is_file():
+            self._write_status_snapshot("stopped")
 
     def serve_forever(self) -> None:
         self.start()
@@ -303,7 +340,7 @@ class BrokerDaemon(
             try:
                 self._join_connection_threads(5)
             finally:
-                self._cleanup()
+                self._cleanup(suppress_raise=True)
 
     def _start_connection_thread(self, connection: socket.socket) -> None:
         thread = threading.Thread(
@@ -455,7 +492,14 @@ class BrokerDaemon(
 
     def _wake_server(self) -> None:
         # Without a server of our own, whoever answers that path is another broker.
-        if self._server is None or not self.socket_path.exists():
+        if self._server is None:
+            return
+        bound = self._bound_socket()
+        if bound is None or (
+            self._socket_identity is not None
+            and (bound.st_dev, bound.st_ino) != self._socket_identity
+        ):
+            self._abort_accept()
             return
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
@@ -464,7 +508,25 @@ class BrokerDaemon(
                 client.sendall(b'{"method":"broker/wake"}\n')
                 client.recv(4096)
         except (OSError, TimeoutError):
+            pass
+        finally:
+            self._abort_accept()
+
+    def _abort_accept(self) -> None:
+        """End a blocked ``accept`` that connecting through the path cannot.
+
+        Linux wakes the accepting thread on ``shutdown()``; macOS refuses
+        ``shutdown()`` on a listening socket (``ENOTCONN``) and aborts the
+        accept on ``close()`` instead, so both are called. Cleanup later finds
+        the socket closed: its own ``shutdown()`` is suppressed and a second
+        ``close()`` does nothing.
+        """
+        server = self._server
+        if server is None:
             return
+        with contextlib.suppress(OSError):
+            server.shutdown(socket.SHUT_RDWR)
+        server.close()
 
     def _write_lock_owner(self, handle: int) -> None:
         owner = json.dumps({"owner": "mcp-broker", "pid": os.getpid()}, sort_keys=True)
@@ -510,9 +572,158 @@ class BrokerDaemon(
         # Keep the inode stable: unlinking after unlock lets another process
         # hold the old inode while a third process locks a replacement file.
 
-    def _cleanup(self) -> None:
+    def _remove_stale_socket_before_bind(self) -> None:
+        try:
+            existing = os.lstat(self.socket_path)
+        except FileNotFoundError:
+            return
+        if not stat.S_ISSOCK(existing.st_mode):
+            if stat.S_ISDIR(existing.st_mode):
+                self.socket_path.unlink()
+            raise BrokerDaemonError(f"refusing to overwrite non-socket at {self.socket_path}")
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                probe.settimeout(0.2)
+                probe.connect(str(self.socket_path))
+        except ConnectionRefusedError:
+            self._socket_identity = (existing.st_dev, existing.st_ino)
+            try:
+                self._unlink_own_socket()
+            finally:
+                self._socket_identity = None
+            return
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise BrokerDaemonError(f"broker socket unavailable: {self.socket_path}: {exc}") from exc
+        raise BrokerDaemonError(f"broker socket already listening: {self.socket_path}")
+
+    def _bound_socket(self) -> os.stat_result | None:
+        """The socket file this daemon just bound, or None when it cannot be read.
+
+        A directory that lost its permissions between the bind and this read is
+        a real condition, and the daemon still serves. The identity is then
+        unknown, so its cleanup will not unlink anything: leaving another
+        process's file in place is the safe half of that trade.
+        """
+        try:
+            result = os.lstat(self.socket_path)
+        except OSError:
+            return None
+        return result if stat.S_ISSOCK(result.st_mode) else None
+
+    def _unlink_own_socket(self) -> None:
+        """Remove the socket file only while it is still the one bound here.
+
+        A check followed by an unlink by name leaves a window: a replacement
+        installed between the two would be the file deleted. The path is
+        renamed to a name of this process's own first, and the file moved is
+        then compared with the one bound.
+
+        What remains possible: the identity is read, then the path is renamed,
+        so a replacement installed in that window is moved to the quarantine.
+        It is put back by a hard link that refuses an existing name, so neither
+        a file that took the path meanwhile nor the displaced one is ever
+        overwritten or deleted. During the window its clients see the path
+        missing. If the filesystem refuses a hard link to a socket, the
+        displaced file stays under the quarantine name. The window itself
+        cannot be closed with portable POSIX calls: there is no
+        compare-and-rename.
+        """
+        identity = self._socket_identity
+        if identity is None:
+            return
+        quarantine = self._quarantine_socket()
+        if quarantine is None:
+            return
+        self._settle_quarantine(quarantine, identity)
+
+    def _quarantine_socket(
+        self, *, rename: Callable[[Path, Path], None] = os.rename
+    ) -> Path | None:
+        """Move the socket path to a name this process made, or None.
+
+        The file at the path is checked first, so a replacement that was
+        already there is never moved. The quarantine name is created here with
+        ``mkstemp``, so the rename can only replace a file this daemon made:
+        an earlier run with a recycled pid cannot have left a name that
+        collides with it.
+
+        ``rename`` is the seam for the window between the check and the move,
+        where another process can remove the path: the default is the real
+        ``os.rename``.
+        """
+        try:
+            current = os.lstat(self.socket_path)
+        except OSError:
+            return None
+        if (current.st_dev, current.st_ino) != self._socket_identity:
+            return None
+        descriptor, name = tempfile.mkstemp(
+            prefix=f"{self.socket_path.name}.stale-{os.getpid()}-",
+            dir=self.socket_path.parent,
+        )
+        os.close(descriptor)
+        quarantine = Path(name)
+        try:
+            rename(self.socket_path, quarantine)
+        except FileNotFoundError:
+            # Gone between the check and the rename. Nothing was taken.
+            quarantine.unlink(missing_ok=True)
+            return None
+        except BaseException:
+            quarantine.unlink(missing_ok=True)
+            raise
+        return quarantine
+
+    def _settle_quarantine(
+        self, quarantine: Path, identity: tuple[int, int]
+    ) -> None:
+        """Keep or remove the quarantined file, by the identity it was bound to."""
+        try:
+            held = os.lstat(quarantine)
+        except FileNotFoundError:
+            # Removed by a reaper or an operator: nothing is left to decide.
+            return
+        if (held.st_dev, held.st_ino) == identity:
+            quarantine.unlink(missing_ok=True)
+            return
+        self._restore_quarantined(quarantine)
+
+    def _restore_quarantined(self, quarantine: Path) -> None:
+        """Put a displaced file back without replacing whoever holds the path.
+
+        A rename back would overwrite a file created at the path after the
+        quarantine. ``link`` refuses an existing name, so a path that was taken
+        meanwhile keeps its new owner and the displaced file stays quarantined:
+        neither file is lost. A filesystem that refuses a hard link to a socket
+        leaves it quarantined too.
+        """
+        try:
+            os.link(quarantine, self.socket_path)
+        except OSError:
+            return
+        # Both names are the same file; the path is what matters. An unlink
+        # that fails here can only be a concurrent change, and the link stands.
+        with contextlib.suppress(OSError):
+            quarantine.unlink()
+
+    def _remove_socket_metadata(self) -> None:
+        """Remove this daemon's socket metadata, never another process's."""
+        path = self._socket_owner_file
+        try:
+            recorded = json.loads(path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            return
+        if isinstance(recorded, dict) and recorded.get("pid") == os.getpid():
+            path.unlink(missing_ok=True)
+
+    def _cleanup(self, *, suppress_raise: bool = False) -> None:
         with self._cleanup_lock:
             if self._cleanup_done:
+                if not suppress_raise and self._cleanup_error is not None:
+                    error, self._cleanup_error = self._cleanup_error, None
+                    raise error
                 return
             # Once per run, even when a step fails: after the lock is released, a
             # second pass could remove the next daemon's socket.
@@ -524,17 +735,30 @@ class BrokerDaemon(
             # Only the lock holder owns the socket, its record and the status.
             if self._lock_handle is not None:
                 steps += [
-                    partial(self.socket_path.unlink, missing_ok=True),
-                    partial(self._socket_owner_file.unlink, missing_ok=True),
+                    self._unlink_own_socket,
+                    self._remove_socket_metadata,
                     self._release_lock,
                     self._record_stopped,
                 ]
-            run_all(steps)
+            try:
+                run_all(steps)
+            except Exception as exc:
+                if suppress_raise:
+                    self._cleanup_error = exc
+                    return
+                raise
 
     def _close_server(self) -> None:
         server, self._server = self._server, None
         if server is not None:
-            server.close()
+            # On Linux close() leaves a thread blocked in accept() asleep,
+            # and that non-daemon serve thread then keeps the process
+            # alive; shutdown() wakes it. macOS aborts the accept on close
+            # and refuses shutdown on a listening socket, hence the suppress.
+            with contextlib.suppress(OSError):
+                server.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                server.close()
 
     def _stop_upstreams_for_cleanup(self) -> None:
         try:
@@ -545,7 +769,7 @@ class BrokerDaemon(
 
     def _record_stopped(self) -> None:
         if not self._stop_logged:
-            self._write_log("daemon.stopped")
+            self._write_log("daemon.stopped", thread=threading.current_thread().name)
             self._stop_logged = True
         self._write_status_snapshot("stopped")
 

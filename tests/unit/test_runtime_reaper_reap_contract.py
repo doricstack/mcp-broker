@@ -2,6 +2,7 @@
 
 import json
 import os
+import resource
 import signal
 import subprocess
 import sys
@@ -775,3 +776,198 @@ def test_a_marked_child_forked_between_the_proof_and_the_kill_is_not_left_behind
         leader.wait(timeout=5)
         assert leader.stdout is not None
         leader.stdout.close()
+
+
+def test_reaper_skips_stale_socket_recorded_outside_runtime_and_leaves_decoy_alone(
+    tmp_path: Path,
+) -> None:
+    """A socket record naming a path outside runtime/sockets must not unlink a
+    same-named file inside runtime/sockets or the external file itself."""
+    paths = _paths(tmp_path)
+    external_socket = tmp_path / "outside" / "broker.sock"
+    external_socket.parent.mkdir(parents=True)
+    external_socket.write_text("not ours to remove", encoding="utf-8")
+    decoy = paths.sockets_dir / "broker.sock"
+    decoy.write_text("decoy", encoding="utf-8")
+    metadata_path = write_socket_metadata(
+        paths,
+        socket_name="broker.sock",
+        socket_path=external_socket,
+        pid=NEVER_ISSUED + 555,
+        broker_pid=NEVER_ISSUED + 555,
+    )
+
+    report = RuntimeReaper(paths).reap()
+
+    assert report == ReapReport(skipped_sockets=("broker.sock",))
+    assert external_socket.read_text(encoding="utf-8") == "not ours to remove"
+    assert decoy.read_text(encoding="utf-8") == "decoy"
+    assert not metadata_path.exists()
+
+
+def test_reaper_skipped_socket_cleanup_tolerates_concurrent_metadata_unlink(
+    tmp_path: Path,
+) -> None:
+    paths = _paths(tmp_path)
+    external_socket = tmp_path / "outside" / "broker.sock"
+    external_socket.parent.mkdir(parents=True)
+    external_socket.write_text("not ours to remove", encoding="utf-8")
+    metadata_path = write_socket_metadata(
+        paths,
+        socket_name="broker.sock",
+        socket_path=external_socket,
+        pid=NEVER_ISSUED + 558,
+        broker_pid=NEVER_ISSUED + 558,
+    )
+
+    report = RuntimeReaper(paths, read_metadata=_read_then_remove(metadata_path)).reap()
+
+    assert report == ReapReport(skipped_sockets=("broker.sock",))
+    assert external_socket.read_text(encoding="utf-8") == "not ours to remove"
+    assert not metadata_path.exists()
+
+
+def test_reaper_skipped_socket_does_not_block_later_stale_socket(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    external_socket = tmp_path / "outside" / "aaa-outside.sock"
+    external_socket.parent.mkdir(parents=True)
+    external_socket.write_text("not ours to remove", encoding="utf-8")
+    skipped_metadata = write_socket_metadata(
+        paths,
+        socket_name="aaa-outside.sock",
+        socket_path=external_socket,
+        pid=NEVER_ISSUED + 559,
+        broker_pid=NEVER_ISSUED + 559,
+    )
+    stale_metadata = _socket_record(paths, "zzz-stale.sock", NEVER_ISSUED + 560)
+
+    report = RuntimeReaper(paths).reap()
+
+    assert report == ReapReport(
+        stale_sockets=("zzz-stale.sock",),
+        skipped_sockets=("aaa-outside.sock",),
+    )
+    assert external_socket.read_text(encoding="utf-8") == "not ours to remove"
+    assert not skipped_metadata.exists()
+    assert not (paths.sockets_dir / "zzz-stale.sock").exists()
+    assert not stale_metadata.exists()
+
+
+def test_reaper_reports_unreadable_records_and_continues(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    torn = paths.upstream_pid_dir / "aaa-torn.json"
+    torn.write_text("{not json", encoding="utf-8")
+    folder_record = paths.socket_owner_dir / "bbb-folder.json"
+    folder_record.mkdir()
+    later = _stale_record(paths, "zzz-later")
+
+    report = RuntimeReaper(paths).reap()
+
+    assert report == ReapReport(
+        stale_pidfiles=("zzz-later",),
+        unreadable_records=("aaa-torn.json", "bbb-folder.json"),
+    )
+    assert torn.exists()
+    assert folder_record.is_dir()
+    assert not later.exists()
+
+
+def test_set_aside_keeps_already_set_aside_record_name_unchanged(tmp_path: Path) -> None:
+    record = tmp_path / "upstream.unproven-42.json"
+    record.write_text("{}", encoding="utf-8")
+
+    runtime_reaper._set_aside(record, 42)
+
+    assert record.exists()
+    assert [path.name for path in tmp_path.iterdir()] == ["upstream.unproven-42.json"]
+
+
+def test_reaper_unlinks_only_recorded_socket_path_inside_runtime(tmp_path: Path) -> None:
+    """When socket_path is recorded inside runtime/sockets, the reaper unlinks
+    that recorded file and leaves any unrelated basename alone."""
+    paths = _paths(tmp_path)
+    recorded_socket = paths.sockets_dir / "actual.sock"
+    recorded_socket.touch()
+    unrelated_socket = paths.sockets_dir / "broker.sock"
+    unrelated_socket.write_text("keep", encoding="utf-8")
+    metadata_path = write_socket_metadata(
+        paths,
+        socket_name="broker.sock",
+        socket_path=recorded_socket,
+        pid=NEVER_ISSUED + 556,
+        broker_pid=NEVER_ISSUED + 556,
+    )
+
+    report = RuntimeReaper(paths).reap()
+
+    assert report == ReapReport(stale_sockets=("broker.sock",))
+    assert not recorded_socket.exists()
+    assert unrelated_socket.read_text(encoding="utf-8") == "keep"
+    assert not metadata_path.exists()
+
+
+@pytest.mark.parametrize("recorded_value", [None, ""], ids=["missing-key", "empty-string"])
+def test_reaper_falls_back_to_runtime_sockets_dir_for_legacy_socket_record(
+    tmp_path: Path, recorded_value: str | None
+) -> None:
+    paths = _paths(tmp_path)
+    legacy_socket = paths.sockets_dir / "legacy.sock"
+    legacy_socket.touch()
+    payload: dict[str, object] = {
+        "owner": "mcp-broker",
+        "socket_name": "legacy.sock",
+        "pid": NEVER_ISSUED + 557,
+        "broker_pid": NEVER_ISSUED + 557,
+    }
+    if recorded_value is not None:
+        payload["socket_path"] = recorded_value
+    metadata_path = paths.socket_owner_dir / "legacy.sock.json"
+    metadata_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    report = RuntimeReaper(paths).reap()
+
+    assert report == ReapReport(stale_sockets=("legacy.sock",))
+    assert not legacy_socket.exists()
+    assert not metadata_path.exists()
+
+
+@contextmanager
+def _no_descriptors_after_reading(target: Path) -> Iterator[runtime_reaper.MetadataReader]:
+    """The real reader, and no new descriptor from the target's read to the next.
+
+    Without one neither ps can be started nor a file under /proc opened, so the
+    kernel refuses every way to read a start time. The process keeps running.
+    """
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+
+    def read(metadata_path: Path) -> dict[str, object]:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+        payload = runtime_reaper._read_metadata(metadata_path)
+        if metadata_path == target:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (0, hard))
+        return payload
+
+    try:
+        yield read
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
+def test_reaper_does_not_signal_live_group_when_leader_start_time_is_unreadable(
+    tmp_path: Path,
+) -> None:
+    """A live leader whose start time cannot be read cannot be distinguished
+    from a recycled pid, so its group is not signaled and its record stays."""
+    paths = _paths(tmp_path)
+    with marked_leader(MARK) as upstream:
+        metadata_path = _upstream_record(paths, upstream.pid, broker_pid=finished_pid())
+        # Its read ends the shortage, so the rest of the reap runs as usual.
+        later = _stale_record(paths, "zzz-later")
+
+        with _no_descriptors_after_reading(metadata_path) as read:
+            report = RuntimeReaper(paths, read_metadata=read).reap()
+
+        assert report == ReapReport(stale_pidfiles=("zzz-later",))
+        assert not later.exists()
+        assert metadata_path.exists()
+        assert upstream.poll() is None

@@ -4,6 +4,36 @@ All notable public changes will be recorded here.
 
 ## Unreleased
 
+- Add an optional `call_guard` to an upstream: a program the daemon runs before
+  each tool call reaches that upstream, on every route and for every client. It
+  reads the resolved tool and arguments as JSON on stdin. Exit code 0 allows;
+  any other exit, a signal, a timeout or a program that cannot start refuses
+  the call. Layered config composition refuses a later layer that would change
+  or remove a guard. An upstream without the key behaves as before.
+- Fix the status file going back to an older request count when two requests
+  finished at nearly the same time.
+- A daemon whose socket file was removed or replaced still stops when told to,
+  instead of waiting for a client that can no longer reach it. The socket's
+  metadata now records its full path.
+- A starting daemon replaces an old socket only when a connection to it is
+  refused and it is still the same file. It stops with an error on a live
+  listener or a file that is no socket.
+- Orphan cleanup leaves a daemon socket outside the runtime's own socket folder
+  alone and lists it as skipped.
+- The Python client, the relay and the Rust client hold to the call's deadline
+  while writing as well as reading, and to a size limit on what they read. The
+  daemon answers a request that is too large or malformed with an error.
+- When a stdio upstream exits, its pipes and process are cleaned up before the
+  next call starts a new one. A file descriptor too high for `select()` is
+  reported as an error of that call.
+- Commands that need no daemon, such as `service plan --platform windows`, no
+  longer load POSIX-only modules. The docs say the daemon itself is POSIX only.
+- Add `mcp_broker.testing`: a real daemon, a launcher and a scripted upstream
+  for tests, with scrubbed transcript fixtures.
+- Mutation tooling: a slice with no mutants is settled with evidence, carve-out
+  rows are bound to their exact mutant and hashed per slice, and the affected
+  test selector builds its import graph once per run.
+
 ## 2.3.0 - 2026-12-13
 
 - Add portable `broker.shared_idle_timeout_seconds` (and

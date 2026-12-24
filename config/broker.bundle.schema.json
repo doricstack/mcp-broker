@@ -192,6 +192,32 @@
         },
         "strict_initialization": {
           "type": "boolean"
+        },
+        "call_guard": {
+          "$ref": "#/$defs/callGuard"
+        }
+      }
+    },
+    "callGuard": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["command"],
+      "properties": {
+        "command": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "not": {
+              "pattern": "\\{runtime\\."
+            }
+          }
+        },
+        "timeout_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60
         }
       }
     },
