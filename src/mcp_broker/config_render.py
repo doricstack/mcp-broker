@@ -220,6 +220,8 @@ def _tool_timeout_warnings(config: BrokerConfig, client: ClientRenderConfig) -> 
     longest_seconds, longest_name = 0, ""
     for upstream in _reachable_upstreams(config, client):
         seconds = max([upstream.health.call_timeout_seconds, *upstream.tool_timeouts.values()])
+        if upstream.call_guard is not None:
+            seconds += upstream.call_guard.timeout_seconds
         if seconds > longest_seconds:
             longest_seconds, longest_name = seconds, upstream.name
     key = f"clients.{client.name}.tool_timeout_sec"

@@ -130,6 +130,10 @@ allows only one `tools/call` at a time for write-capable or fragile servers.
 Use this for shared local-user auth MCPs when one account or token cache should
 be reused but writes can conflict.
 
+`call_guard` names a program that must allow each `tools/call` before the
+upstream gets it. A refused call answers with JSON-RPC error `-32000`. See
+`docs/safety.md` for the input, the rules and what is not checked.
+
 `broker_close_session` releases only `per_session` upstreams associated with
 the calling broker session. It takes no session identifier argument: the daemon
 uses the client-shim session metadata, so one client cannot close another
@@ -150,7 +154,8 @@ exposure, mode, transport, mutation flag, PID, restart count, session count,
 last error, `auth_probe`, auth state, and auth-repair counters. `auth_probe` is
 a passive credential-source check that reports `credentials_missing`,
 `credentials_present`, `oauth_refresh_expired`, `auth_repair_configured`, or
-`none`.
+`none`. An upstream with a `call_guard` also reports `call_guard: true`, never the
+program.
 
 The status payload also reports broker identity fields from `broker.identity`:
 `broker_id`, `environment`, `bundle_version`, `schema_version`, the active

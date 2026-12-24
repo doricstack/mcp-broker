@@ -420,6 +420,16 @@ upstreams:
       - protected
     mutating: true
     serialize_calls: true
+    # call_guard runs a program of yours before each tool call to this upstream.
+    # It gets the resolved call as JSON on stdin. Exit code 0 allows the call;
+    # anything else refuses it, including a timeout or a missing program.
+    # The program path must be absolute after $NAME and ~ are expanded. The
+    # {runtime...} values are refused here. No shell is involved.
+    # DEFAULT: timeout_seconds is 10, at most 60. Omit the key for no guard.
+    call_guard:
+      command:
+        - $HOME/mcp/mcp-broker/guards/example-guard
+      timeout_seconds: 10
     health:
       ready_timeout_seconds: 10
       call_timeout_seconds: 30

@@ -30,6 +30,7 @@ from mcp_broker.stdio_responses import (
 )
 from mcp_broker.upstream_stdio_lifecycle import (
     StdioUpstreamError,
+    StdioUpstreamExited,
     StdioUpstreamLifecycleMixin,
     StdioUpstreamTimeout,
 )
@@ -182,6 +183,8 @@ class StdioUpstreamProcess(StdioUpstreamLifecycleMixin):
                 raise
             except Exception as exc:
                 self._last_error = bounded_error_text(exc)
+                if isinstance(exc, StdioUpstreamExited):
+                    self._reset_after_exit_locked()
                 raise
             self._last_error = None
             return result
@@ -217,6 +220,8 @@ class StdioUpstreamProcess(StdioUpstreamLifecycleMixin):
                 raise
             except Exception as exc:
                 self._last_error = bounded_error_text(exc)
+                if isinstance(exc, StdioUpstreamExited):
+                    self._reset_after_exit_locked()
                 raise
             self._last_error = None
             return tools
@@ -279,6 +284,33 @@ class StdioUpstreamProcess(StdioUpstreamLifecycleMixin):
             restart_count=self._restart_count,
             reason="timeout",
         )
+
+    def _reset_after_exit_locked(self) -> None:
+        """Stop a child whose pipe closed, so the next call starts a new one.
+
+        An end of file arrives while the child is still finishing its exit, and
+        poll() can report it running for a moment afterwards. A client that
+        kept that child answered the next request with the same exit instead of
+        a fresh child, which is the race a crash and its restart hit under
+        load. stop() waits for the child, so the exit is visible to the next
+        start. Only a transport failure reaches here: an upstream that answers
+        with a JSON-RPC error is still serving and keeps its child.
+        """
+        last_error = self._last_error
+        try:
+            self.stop()
+        except OSError:
+            pass
+        finally:
+            self._initialized = False
+            self._stdout_buffer = bytearray()
+            self._restart_count += 1
+            self._last_error = last_error
+            self._emit_event(
+                "upstream.restart",
+                restart_count=self._restart_count,
+                reason="exited",
+            )
 
     def _inactive_health(self, state: str) -> dict[str, object]:
         return {
@@ -453,14 +485,16 @@ class StdioUpstreamProcess(StdioUpstreamLifecycleMixin):
     ) -> None:
         stdin = process.stdin
         if stdin is None:
-            raise StdioUpstreamError(f"upstream stdin closed: {self.upstream.name}")
+            raise StdioUpstreamExited(f"upstream stdin closed: {self.upstream.name}")
         line = json.dumps(payload, sort_keys=True).encode() + b"\n"
         try:
             send_bytes(stdin, line, deadline=deadline, lock=self._pipe_lock)
         except TimeoutError as exc:
             raise StdioUpstreamTimeout(f"upstream timed out: {self.upstream.name}") from exc
         except (OSError, ValueError) as exc:
-            raise StdioUpstreamError(f"upstream stdin closed: {self.upstream.name}") from exc
+            if isinstance(exc, ValueError) and "filedescriptor out of range" in str(exc):
+                raise StdioUpstreamError(f"upstream stdin select failed: {self.upstream.name}") from exc
+            raise StdioUpstreamExited(f"upstream stdin closed: {self.upstream.name}") from exc
 
     def _read_response(
         self,
@@ -504,10 +538,12 @@ class StdioUpstreamProcess(StdioUpstreamLifecycleMixin):
             try:
                 readable, _, _ = select.select([stdout], [], [], remaining)
             except (OSError, ValueError) as exc:
+                if isinstance(exc, ValueError) and "filedescriptor out of range" in str(exc):
+                    raise StdioUpstreamError(f"upstream stdout select failed: {self.upstream.name}") from exc
                 raise self._stdout_closed() from exc
             if not readable:
                 if process is not None and child_exited(process):
-                    raise StdioUpstreamError(
+                    raise StdioUpstreamExited(
                         f"upstream exited without response: {self.upstream.name}"
                     )
                 raise StdioUpstreamTimeout(f"upstream timed out: {self.upstream.name}")
@@ -517,13 +553,13 @@ class StdioUpstreamProcess(StdioUpstreamLifecycleMixin):
                 except (OSError, ValueError) as exc:
                     raise self._stdout_closed() from exc
             if not chunk:
-                raise StdioUpstreamError(f"upstream exited without response: {self.upstream.name}")
+                raise StdioUpstreamExited(f"upstream exited without response: {self.upstream.name}")
             self._stdout_buffer += chunk
         raw, self._stdout_buffer = self._stdout_buffer.split(b"\n", 1)
         return bytes(raw)
 
-    def _stdout_closed(self) -> StdioUpstreamError:
-        return StdioUpstreamError(f"upstream stdout closed: {self.upstream.name}")
+    def _stdout_closed(self) -> StdioUpstreamExited:
+        return StdioUpstreamExited(f"upstream stdout closed: {self.upstream.name}")
 
     def _emit_event(self, event: str, **fields: object) -> None:
         if self._event_logger is None:

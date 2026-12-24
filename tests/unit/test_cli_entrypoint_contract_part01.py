@@ -1,5 +1,6 @@
 import runpy
 import os
+import subprocess
 import sys
 from io import BytesIO
 from pathlib import Path
@@ -527,6 +528,49 @@ def test_top_level_cli_stdio_argv_default_does_not_enable_init(tmp_path: Path) -
         "--config",
         str(config_path),
     ]
+
+def test_the_cli_refuses_an_unknown_module_attribute() -> None:
+    from mcp_broker import cli, daemon
+
+    assert cli.__getattr__("daemon_main") is daemon.main
+    assert cli.__getattr__("BrokerDaemon") is daemon.BrokerDaemon
+    assert cli.__getattr__("BrokerDaemonError") is daemon.BrokerDaemonError
+    with pytest.raises(
+        AttributeError,
+        match=r"^module 'mcp_broker\.cli' has no attribute 'not_a_command'$",
+    ):
+        cli.__getattr__("not_a_command")
+
+
+def test_the_cli_renders_a_service_plan_without_importing_the_daemon(
+    tmp_path: Path,
+) -> None:
+    """The Windows plan is rendered on a host with no fcntl. The daemon is
+    imported only by the commands that run one, so loading this CLI and
+    rendering a plan must not load it."""
+    script = (
+        "import sys\n"
+        "sys.modules['fcntl'] = None\n"
+        "from mcp_broker import cli\n"
+        "code = cli.main(['service', 'plan', '--platform', 'windows',\n"
+        f"    '--runtime-root', {str(tmp_path / 'runtime')!r},\n"
+        f"    '--socket-path', {str(tmp_path / 'broker.sock')!r},\n"
+        f"    '--config', {str(tmp_path / 'broker.yaml')!r},\n"
+        "    '--daemon-command', 'daemon',\n"
+        f"    '--home-dir', {str(tmp_path / 'home')!r}])\n"
+        "print('daemon-loaded:', 'mcp_broker.daemon' in sys.modules)\n"
+        "raise SystemExit(code)\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert "daemon-loaded: False" in completed.stdout
+
 
 def test_top_level_cli_stdio_runs_daemon_and_client_in_process(
     tmp_path: Path,

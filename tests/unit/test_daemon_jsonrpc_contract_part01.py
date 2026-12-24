@@ -1,7 +1,12 @@
+from collections.abc import Iterator
+import contextlib
+import errno
 from pathlib import Path
 import json
 import os
+import shutil
 import socket
+import sys
 import tempfile
 import threading
 import pytest
@@ -293,28 +298,81 @@ def test_daemon_notification_request_log_does_not_restart_upstreams(tmp_path: Pa
     assert connection.sent == b""
     assert client.ensure_running_calls == 0
 
+# A blocked accept the code under test ends returns at once; one it leaves
+# blocked never does, so any bound separates them. This one allows for load.
+ACCEPT_WAKE_BOUND_SECONDS = 5.0
+
+
+@pytest.fixture
+def socket_dir() -> Iterator[Path]:
+    """A short directory for ``AF_UNIX`` paths: macOS caps one at 104 bytes,
+    and ``tmp_path`` runs past that."""
+    path = Path(tempfile.mkdtemp(prefix="mb-", dir="/tmp"))
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+class _BlockedAccept:
+    """A real listener with a thread blocked in its ``accept()``.
+
+    One probe connection is accepted first, so the thread is known to have
+    reached ``accept`` and gone back into it; the listener's path is then
+    removed, leaving nothing to connect to.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.listener.bind(str(path))
+        self.listener.listen()
+        self.errors: list[OSError] = []
+        self._probed = threading.Event()
+        self.thread = threading.Thread(target=self._accept, daemon=True)
+        self.thread.start()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            probe.connect(str(path))
+        assert self._probed.wait(ACCEPT_WAKE_BOUND_SECONDS)
+        path.unlink()
+        self.thread.join(0.2)
+        assert self.thread.is_alive(), "the thread never went back into accept"
+
+    def _accept(self) -> None:
+        while True:
+            try:
+                connection, _ = self.listener.accept()
+            except OSError as exc:
+                self.errors.append(exc)
+                return
+            connection.close()
+            self._probed.set()
+
+    def joined(self) -> bool:
+        self.thread.join(ACCEPT_WAKE_BOUND_SECONDS)
+        return not self.thread.is_alive()
+
+    def release(self) -> None:
+        """Free a thread the code under test left blocked: Linux wakes it on
+        ``shutdown()``, macOS on ``close()``."""
+        with contextlib.suppress(OSError):
+            self.listener.shutdown(socket.SHUT_RDWR)
+        self.listener.close()
+        self.thread.join(ACCEPT_WAKE_BOUND_SECONDS)
+
+
 def test_daemon_serve_loop_does_not_let_one_connection_block_next_request(
-    tmp_path: Path,
+    socket_dir: Path,
 ) -> None:
     from mcp_broker.daemon import BrokerDaemon
 
+    socket_path = socket_dir / "broker.sock"
     first_started = threading.Event()
     release_first = threading.Event()
     fast_handled = threading.Event()
-    accepted = [_ContextConnection("slow"), _ContextConnection("fast")]
-
-    class FakeServer:
-        def accept(self) -> tuple["_ContextConnection", object]:
-            if accepted:
-                return accepted.pop(0), None
-            raise OSError("closed")
-
-        def close(self) -> None:
-            return None
 
     class TestDaemon(BrokerDaemon):
-        def _handle_connection(self, connection: "_ContextConnection") -> None:  # type: ignore[override]
-            if connection.name == "slow":
+        def _handle_connection(self, connection: socket.socket) -> None:  # type: ignore[override]
+            if connection.recv(4) == b"slow":
                 first_started.set()
                 release_first.wait(timeout=2)
                 return
@@ -322,16 +380,134 @@ def test_daemon_serve_loop_does_not_let_one_connection_block_next_request(
             self._stop_requested.set()
             release_first.set()
 
-    daemon = TestDaemon(runtime_root=tmp_path / "runtime", socket_path=tmp_path / "broker.sock")
-    daemon._server = FakeServer()  # type: ignore[assignment]
+    daemon = TestDaemon(runtime_root=socket_dir / "runtime", socket_path=socket_path)
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(socket_path))
+    listener.listen()
+    daemon._server = listener
     thread = threading.Thread(target=daemon._serve_loop)
     thread.start()
+    clients = [socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) for _ in range(2)]
     try:
+        clients[0].connect(str(socket_path))
+        clients[0].sendall(b"slow")
         assert first_started.wait(timeout=1)
+        clients[1].connect(str(socket_path))
+        clients[1].sendall(b"fast")
         assert fast_handled.wait(timeout=1)
+        # The serve loop can be back in accept before the stop flag is set.
+        daemon._wake_server()
+        thread.join(ACCEPT_WAKE_BOUND_SECONDS)
+        assert not thread.is_alive()
     finally:
         release_first.set()
-        thread.join(timeout=1)
+        for client in clients:
+            client.close()
+        with contextlib.suppress(OSError):
+            listener.shutdown(socket.SHUT_RDWR)
+        listener.close()
+        thread.join(ACCEPT_WAKE_BOUND_SECONDS)
+    assert daemon._server is None
+
+
+def test_daemon_cleanup_ends_an_accept_whose_socket_path_is_gone(socket_dir: Path) -> None:
+    from mcp_broker.daemon import BrokerDaemon
+
+    socket_path = socket_dir / "broker.sock"
+    daemon = BrokerDaemon(runtime_root=socket_dir / "runtime", socket_path=socket_path)
+    blocked = _BlockedAccept(socket_path)
+    daemon._server = blocked.listener
+    try:
+        daemon._cleanup()
+
+        assert blocked.joined()
+        assert daemon._server is None
+    finally:
+        blocked.release()
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason=(
+        "only Linux shows the order: its accept wakes on shutdown() and sleeps "
+        "through close(), while macOS refuses shutdown() on a listening socket "
+        "and wakes on close() whichever comes first"
+    ),
+)
+def test_daemon_cleanup_shuts_the_listening_socket_down_before_closing_it(
+    socket_dir: Path,
+) -> None:
+    """A close first would leave the Linux accept asleep and make the later
+    shutdown fail on a closed descriptor; the accept waking with ``EINVAL``
+    is the shutdown having reached it on a socket still open."""
+    from mcp_broker.daemon import BrokerDaemon
+
+    socket_path = socket_dir / "broker.sock"
+    daemon = BrokerDaemon(runtime_root=socket_dir / "runtime", socket_path=socket_path)
+    blocked = _BlockedAccept(socket_path)
+    daemon._server = blocked.listener
+    try:
+        daemon._cleanup()
+
+        assert blocked.joined()
+        assert [error.errno for error in blocked.errors] == [errno.EINVAL]
+    finally:
+        blocked.release()
+
+
+def test_daemon_wake_without_a_socket_path_ends_the_accept_itself(socket_dir: Path) -> None:
+    """With no path to connect through, the wake shuts the listening socket
+    down and closes it: Linux wakes ``accept`` on the first, macOS on the
+    second."""
+    from mcp_broker.daemon import BrokerDaemon
+
+    socket_path = socket_dir / "broker.sock"
+    daemon = BrokerDaemon(runtime_root=socket_dir / "runtime", socket_path=socket_path)
+    blocked = _BlockedAccept(socket_path)
+    daemon._server = blocked.listener
+    try:
+        daemon._wake_server()
+
+        assert blocked.joined()
+    finally:
+        blocked.release()
+
+
+@pytest.mark.parametrize("occupant", ["regular file", "stale socket"])
+def test_daemon_wake_through_a_path_that_refuses_the_connect_ends_the_accept_itself(
+    socket_dir: Path, occupant: str
+) -> None:
+    """A path that exists but refuses the connect wakes nothing, so the wake
+    ends the accept the same way it does for a missing path."""
+    from mcp_broker.daemon import BrokerDaemon
+
+    socket_path = socket_dir / "broker.sock"
+    daemon = BrokerDaemon(runtime_root=socket_dir / "runtime", socket_path=socket_path)
+    blocked = _BlockedAccept(socket_path)
+    daemon._server = blocked.listener
+    if occupant == "regular file":
+        socket_path.write_text("", encoding="utf-8")
+    else:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stale:
+            stale.bind(str(socket_path))
+    try:
+        daemon._wake_server()
+
+        assert blocked.joined()
+    finally:
+        blocked.release()
+
+
+def test_daemon_wake_without_a_socket_path_or_a_server_does_nothing(tmp_path: Path) -> None:
+    from mcp_broker.daemon import BrokerDaemon
+
+    daemon = BrokerDaemon(runtime_root=tmp_path / "runtime", socket_path=tmp_path / "gone.sock")
+
+    daemon._wake_server()
+    daemon._abort_accept()
+
+    assert daemon._server is None
+    assert not daemon.socket_path.exists()
 
 def test_daemon_join_waits_for_connection_threads_before_cleanup(tmp_path: Path) -> None:
     from mcp_broker.daemon import BrokerDaemon

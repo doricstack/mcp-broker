@@ -66,6 +66,7 @@ def compose_layered_config(
 
     for layer in layers:
         _validate_layer(layer)
+        before = copy.deepcopy(_upstreams(effective))
         _merge_mapping(
             effective,
             copy.deepcopy(layer.data),
@@ -74,6 +75,9 @@ def compose_layered_config(
             conflicts=conflicts,
             path=(),
         )
+        after = _upstreams(effective)
+        _refuse_call_guard_change(_call_guards(before), _call_guards(after), layer)
+        _refuse_call_guard_detour(before, after, layer)
 
     return LayeredConfigResult(
         effective_config=effective,
@@ -182,6 +186,77 @@ def _merge_mapping(
             _clear_provenance(provenance, dotted)
         target[key] = incoming_value
         _record_provenance(incoming_value, layer, provenance, child_path)
+
+
+def _upstreams(config: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    upstreams = config.get("upstreams")
+    if not isinstance(upstreams, dict):
+        return {}
+    return {str(name): entry for name, entry in upstreams.items() if isinstance(entry, dict)}
+
+
+def _call_guards(upstreams: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    return {
+        name: entry["call_guard"] for name, entry in upstreams.items() if "call_guard" in entry
+    }
+
+
+def _tool_prefix(name: str, entry: dict[str, Any]) -> str:
+    return str(entry.get("tool_prefix", name)) or name
+
+
+def _server(entry: dict[str, Any]) -> tuple[Any, Any] | None:
+    """What an entry reaches: a program and its arguments, or a URL. None if it names neither."""
+    if "command" not in entry:
+        return None
+    # ``args`` belong to a program. An HTTP upstream may carry some, and nothing reads them.
+    is_url = entry.get("transport") in ("http", "sse")
+    return entry["command"], [] if is_url else entry.get("args") or []
+
+
+def _refuse_call_guard_detour(
+    before: dict[str, dict[str, Any]], after: dict[str, dict[str, Any]], layer: LayerDocument
+) -> None:
+    """A later layer may not give a guarded tool name or server an unguarded route."""
+    for name, guard in _call_guards(before).items():
+        prefix = _tool_prefix(name, before[name])
+        server = _server(before[name]) or _server(after[name])
+        # Not the server either: once it moved, a third layer could add the first
+        # one again and nothing here would remember that it was guarded.
+        if (_tool_prefix(name, after[name]), _server(after[name])) != (prefix, server):
+            raise ConfigLayerError(
+                f"layer {layer.name} may not change the tool_prefix, command or args that "
+                f"upstreams.{name}.call_guard covers"
+            )
+        for other, entry in after.items():
+            # The guarded entry itself is among these: its guard cannot have changed.
+            if entry == before.get(other) or entry.get("call_guard") == guard:
+                continue
+            same_server = server is not None and _server(entry) == server
+            if same_server or _tool_prefix(other, entry) == prefix:
+                raise ConfigLayerError(
+                    f"layer {layer.name} may not route upstreams.{other} around "
+                    f"upstreams.{name}.call_guard"
+                )
+
+
+def _refuse_call_guard_change(
+    before: dict[str, Any], after: dict[str, Any], layer: LayerDocument
+) -> None:
+    """A guard an earlier layer set is not a later layer's to weaken."""
+    for name, guard in before.items():
+        if name not in after or after[name] != guard:
+            raise ConfigLayerError(
+                f"layer {layer.name} may not change or remove upstreams.{name}.call_guard"
+            )
+    for name, guard in after.items():
+        # The loader refuses these too. Here they would let a later layer change
+        # ``runtime`` and swap the program while the guard's own text stays put.
+        if "{runtime." in str(guard):
+            raise ConfigLayerError(
+                f"layer {layer.name} may not use {{runtime...}} values in "
+                f"upstreams.{name}.call_guard"
+            )
 
 
 def _record_provenance(

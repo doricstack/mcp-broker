@@ -21,9 +21,15 @@ DEFAULT_HTTP_RETRY_BACKOFF_SECONDS = 0
 DEFAULT_IDLE_TIMEOUT_SECONDS = 900
 DEFAULT_SOCKET_READ_TIMEOUT_SECONDS = 30
 DEFAULT_SOCKET_MAX_REQUEST_BYTES = 16_777_216
+# One answer's size limit, held by the daemon's writer and by every client that
+# reads one, so a tool result the daemon sends is never refused as oversized by
+# the client that asked for it.
+DEFAULT_SOCKET_MAX_RESPONSE_BYTES = 33_554_432
 DEFAULT_CPU_WATCHDOG_PERCENT = 80
 DEFAULT_CPU_WATCHDOG_SECONDS = 10
 DEFAULT_AUTH_REPAIR_TIMEOUT_SECONDS = 300
+DEFAULT_CALL_GUARD_TIMEOUT_SECONDS = 10
+MAX_CALL_GUARD_TIMEOUT_SECONDS = 60
 ALLOWED_AUTH_PROBE_TYPES = frozenset({"oauth_token_file"})
 
 
@@ -180,6 +186,39 @@ class AuthRepairPolicy:
             timeout_seconds=_positive_int(
                 f"{path}.timeout_seconds",
                 raw.get("timeout_seconds", DEFAULT_AUTH_REPAIR_TIMEOUT_SECONDS),
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class CallGuardPolicy:
+    """The program that must allow every tool call to one upstream."""
+
+    command: tuple[str, ...]
+    timeout_seconds: int = DEFAULT_CALL_GUARD_TIMEOUT_SECONDS
+
+    @classmethod
+    def from_mapping(cls, path: str, data: Any) -> "CallGuardPolicy":
+        # An empty value is refused too: it reads as a guard and would be none.
+        if not isinstance(data, dict):
+            raise ValueError(f"{path} must be a mapping")
+        _validate_keys(path, data, {"command", "timeout_seconds"})
+        command = data.get("command")
+        if not isinstance(command, list) or not command:
+            raise ValueError(f"{path}.command must be a non-empty list")
+        if any(not isinstance(part, str) or not part for part in command):
+            raise ValueError(f"{path}.command must contain non-empty strings")
+        timeout = data.get("timeout_seconds", DEFAULT_CALL_GUARD_TIMEOUT_SECONDS)
+        # JSON Schema counts 1.0 as an integer, so the loader does too.
+        if isinstance(timeout, float) and timeout.is_integer():
+            timeout = int(timeout)
+        return cls(
+            command=tuple(command),
+            timeout_seconds=_strict_bounded_int(
+                f"{path}.timeout_seconds",
+                timeout,
+                minimum=1,
+                maximum=MAX_CALL_GUARD_TIMEOUT_SECONDS,
             ),
         )
 

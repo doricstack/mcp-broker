@@ -9,6 +9,7 @@ import threading
 import time
 from typing import Any, cast
 import pytest
+from tests.support.refused_resources import no_new_threads, processes_started
 from tests.support.upstream_processes import (
     child_that_leads_no_group,
     exited_leader,
@@ -608,3 +609,174 @@ def test_stdio_upstream_stop_handles_process_group_signal_errors(tmp_path: Path)
         assert reasons == ["stop_timeout", "final_cleanup", None]
         assert process.returncode == -signal.SIGKILL
         assert client._process is None
+
+
+def test_jsonrpc_request_stops_cached_process_when_capabilities_change(tmp_path: Path) -> None:
+    script = (
+        "import json, os, sys\n"
+        "for line in sys.stdin:\n"
+        "    req = json.loads(line)\n"
+        "    if 'id' not in req:\n"
+        "        continue\n"
+        "    reply = {'jsonrpc': '2.0', 'id': req['id'], 'result': {'pid': os.getpid()}}\n"
+        "    sys.stdout.write(json.dumps(reply) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+    )
+    client = StdioUpstreamProcess(
+        UpstreamConfig(
+            name="fake",
+            command=sys.executable,
+            args=["-c", script],
+            relay_elicitation=True,
+        ),
+        runtime_state_dir=tmp_path / "state",
+    )
+    try:
+        first = client.call_tool("echo", {}, timeout_seconds=5)
+        first_pid = first["pid"]
+        client._initialized = True
+        client._client_capabilities = {"elicitation": {}}
+
+        second = client.call_tool("echo", {}, timeout_seconds=5)
+
+        assert second["pid"] != first_pid
+        assert client.pid == second["pid"]
+    finally:
+        client.stop()
+
+
+def test_read_response_writes_elicitation_reply_and_reads_final_response(tmp_path: Path) -> None:
+    from mcp_broker.elicitation import elicitation_scope
+
+    class ReplyingHost:
+        def __init__(self) -> None:
+            self.timeout = None
+            self.sent: list[bytes] = []
+            self._reply: bytes = b""
+
+        def gettimeout(self):
+            return self.timeout
+
+        def settimeout(self, value):
+            self.timeout = value
+
+        def sendall(self, payload: bytes) -> None:
+            self.sent.append(payload)
+            outbound = json.loads(payload)
+            self._reply = (
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": outbound["id"],
+                        "result": {"action": "accept", "content": {"ok": True}},
+                    }
+                ).encode("utf-8")
+                + b"\n"
+            )
+
+        def recv(self, _size: int) -> bytes:
+            reply, self._reply = self._reply, b""
+            return reply
+
+    client = StdioUpstreamProcess(
+        UpstreamConfig(name="fake", command=sys.executable, relay_elicitation=True),
+        runtime_state_dir=tmp_path / "state",
+    )
+    request = {"jsonrpc": "2.0", "id": "approval", "method": "elicitation/create", "params": {}}
+    final = {"jsonrpc": "2.0", "id": 7, "result": {"content": [{"type": "text", "text": "done"}]}}
+    client._stdout_buffer = bytearray(
+        json.dumps(request).encode("utf-8") + b"\n" + json.dumps(final).encode("utf-8") + b"\n"
+    )
+    read_end, write_end = os.pipe()
+    host = ReplyingHost()
+    host_request = {"params": {"broker_client_capabilities": {"elicitation": {}}}}
+
+    with os.fdopen(read_end, "rb") as reader, os.fdopen(write_end, "wb") as stdin:
+        process = ClosedPipeProcess(stdin=stdin, stdout=io.BytesIO())
+        with elicitation_scope(host, host_request, 4096):
+            response = client._read_response(cast(Any, process), timeout_seconds=3, expected_id=7)
+        stdin.close()
+        written = reader.read()
+
+    assert response == final
+    assert json.loads(written) == {
+        "jsonrpc": "2.0",
+        "id": "approval",
+        "result": {"action": "accept", "content": {"ok": True}},
+    }
+
+
+def test_release_process_ignores_a_process_that_is_no_longer_current(tmp_path: Path) -> None:
+    client = StdioUpstreamProcess(
+        UpstreamConfig(name="fake", command=sys.executable),
+        runtime_state_dir=tmp_path / "state",
+    )
+    current = RunningProcessForHealth()
+    stale = RunningProcessForHealth()
+    client._process = cast(Any, current)
+
+    client._release_process(cast(Any, stale))
+
+    assert client._process is current
+    client._process = None
+
+
+def test_start_rolls_back_and_reraises_when_stderr_drainer_fails(
+    tmp_path: Path,
+) -> None:
+    client = StdioUpstreamProcess(
+        UpstreamConfig(
+            name="fake",
+            command=sys.executable,
+            args=["-c", "import time; time.sleep(30)"],
+        ),
+        runtime_state_dir=tmp_path / "state",
+    )
+
+    # The drainer is the one thread a start needs, and the system refuses it.
+    with processes_started() as spawned, no_new_threads():
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            client._start()
+
+    assert client._process is None
+    assert client.pid is None
+    # The child ran, and the rollback ended and collected it. The others are ps.
+    upstreams = [process for process in spawned if process.args[0] == sys.executable]
+    assert [process.returncode for process in upstreams] == [-signal.SIGTERM]
+
+
+def test_discard_exited_process_is_a_noop_without_a_process(tmp_path: Path) -> None:
+    client = StdioUpstreamProcess(
+        UpstreamConfig(name="fake", command=sys.executable),
+        runtime_state_dir=tmp_path / "state",
+    )
+
+    client._discard_exited_process()
+
+    assert client._process is None
+
+
+def test_write_process_metadata_sets_aside_existing_unconfirmed_record(tmp_path: Path) -> None:
+    from mcp_broker.runtime_reaper import RuntimePaths
+
+    paths = RuntimePaths.from_root(tmp_path / "runtime")
+    paths.ensure()
+    metadata_path = paths.upstream_pid_dir / "fake.json"
+    metadata_path.write_text('{"pid": 1}', encoding="utf-8")
+    client = StdioUpstreamProcess(
+        UpstreamConfig(name="fake", command=sys.executable),
+        runtime_state_dir=tmp_path / "state",
+        runtime_paths=paths,
+    )
+
+    with running_leader() as process:
+        client._process = process
+        client._process_marker = "fresh-mark"
+        client._write_process_metadata()
+        try:
+            orphans = list(paths.upstream_pid_dir.glob("fake.orphan.*.json"))
+            assert len(orphans) == 1
+            assert orphans[0].read_text(encoding="utf-8") == '{"pid": 1}'
+            assert json.loads(metadata_path.read_text(encoding="utf-8"))["pid"] == process.pid
+        finally:
+            client.stop()

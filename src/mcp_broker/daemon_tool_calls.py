@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from mcp_broker.broker import BrokerToolError
+from mcp_broker.call_guard import call_guard_scope
 from mcp_broker.catalog import BrokerCatalogFacade
 from mcp_broker.hybrid_router import HybridRoutingContext, HybridToolRouter
 from mcp_broker.jsonrpc import JsonRpcRequest, JsonRpcResponse
@@ -80,7 +81,10 @@ class BrokerDaemonToolCallMixin:
             profile = self._effective_profile(params, session_context)
         except ValueError as exc:
             return JsonRpcResponse.error(request.id, -32602, str(exc))
-        with broker_request_metadata_scope(result_budget_metadata(profile)):
+        with (
+            broker_request_metadata_scope(result_budget_metadata(profile)),
+            call_guard_scope(None if profile is None else profile.name),
+        ):
             return self._dispatch_tools_call(
                 request=request,
                 name=name,

@@ -2,12 +2,17 @@
 
 import json
 from pathlib import Path
+import shutil
+import socket
+import tempfile
+import threading
 
 import pytest
 
 from mcp_broker.daemon import BrokerDaemon
 from mcp_broker.daemon_errors import BrokerRequestTooLarge
-from mcp_broker.daemon_socket import read_request, send_response
+from mcp_broker.daemon_socket import _encoded_error, read_request, send_response
+from mcp_broker.schema import DEFAULT_SOCKET_MAX_RESPONSE_BYTES
 
 
 pytestmark = pytest.mark.unit
@@ -79,12 +84,83 @@ def test_handle_connection_preserves_a_raw_utf8_request_id(tmp_path: Path) -> No
     assert snapshot["request_errors_total"] == 1
 
 
+def test_the_refusal_bytes_are_sorted_json_on_one_line() -> None:
+    # The refusal is compared as bytes in a few places, so its key order is part
+    # of the contract: insertion order puts "jsonrpc" first and turns an
+    # otherwise identical refusal into different bytes.
+    assert _encoded_error(7, "m") == (
+        b'{"error": {"code": -32603, "message": "m"}, "id": 7, "jsonrpc": "2.0"}\n'
+    )
+
+
+def test_a_refusal_exactly_at_the_cap_keeps_the_id_it_names() -> None:
+    # The second ceiling is checked past the limit, not at it: a refusal that
+    # lands exactly on the cap still names the call it answers.
+    message = f"the answer passed {DEFAULT_SOCKET_MAX_RESPONSE_BYTES} bytes"
+    empty = len(_encoded_error("", message))
+    identifier = "i" * (DEFAULT_SOCKET_MAX_RESPONSE_BYTES - empty)
+    assert len(_encoded_error(identifier, message)) == DEFAULT_SOCKET_MAX_RESPONSE_BYTES
+    connection = ChunkedConnection([])
+
+    send_response(connection, {
+        "jsonrpc": "2.0",
+        "id": identifier,
+        "result": {"body": "x" * DEFAULT_SOCKET_MAX_RESPONSE_BYTES},
+    })
+
+    assert json.loads(connection.sent)["id"] == identifier
+
+
+def test_a_stop_request_wakes_the_server_on_its_own_socket() -> None:
+    # The stop answers first and then pokes the accept loop through the socket
+    # the daemon serves, so a listener standing in for that loop sees the wake.
+    # An AF_UNIX path is capped near 104 bytes, which pytest's tmp_path can
+    # pass, so the socket lives in a short directory of its own.
+    directory = Path(tempfile.mkdtemp(prefix="mb-", dir="/tmp"))
+    try:
+        daemon = BrokerDaemon(runtime_root=directory, socket_path=directory / "broker.sock")
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(daemon.socket_path))
+        listener.listen(1)
+        listener.settimeout(5)
+        daemon._server = listener
+        wake: list[bytes] = []
+
+        def serve_wake() -> None:
+            client, _ = listener.accept()
+            with client:
+                wake.append(client.recv(4096))
+                client.sendall(b'{"jsonrpc":"2.0","id":null,"result":{}}\n')
+
+        thread = threading.Thread(target=serve_wake, daemon=True)
+        thread.start()
+        connection = ChunkedConnection([b'{"jsonrpc":"2.0","id":1,"method":"broker/stop"}\n'])
+        try:
+            daemon._handle_connection(connection)
+        finally:
+            daemon._server = None
+            thread.join(5)
+            listener.close()
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+
+    assert json.loads(wake[0]) == {"method": "broker/wake"}
+    assert json.loads(connection.sent)["id"] == 1
+
+
 @pytest.mark.parametrize(
     ("payload", "limit", "code", "message"),
     [
         (b'{"id":', 64, -32700, "Parse error"),
+        (b'{"id":"\xff"}\n', 64, -32700, "Parse error"),
+        (b"1" * 5000 + b"\n", 6000, -32700, "Parse error"),
+        # Python 3.14 decodes 100,000 levels; every version refuses a million.
+        (b"[" * 1_000_000 + b"]" * 1_000_000 + b"\n", 3_000_000, -32700, "Parse error"),
+        (b"[1, 2]\n", 64, -32600, "json-rpc batches are not supported"),
+        (b"42\n", 64, -32600, "json-rpc payload must be an object"),
         (b"123456\n", 5, -32600, "Request exceeds 5 bytes"),
     ],
+    ids=["truncated-json", "not-utf8", "huge-int", "deep-nesting", "array", "number", "too-large"],
 )
 def test_connection_errors_are_persisted_as_errors(
     tmp_path: Path, payload: bytes, limit: int, code: int, message: str
@@ -106,3 +182,12 @@ def test_connection_errors_are_persisted_as_errors(
     assert [(row["event"], row["status"], row["request_id"], row["method"]) for row in records] == [
         ("request.handled", "error", None, None)
     ]
+
+
+def test_handle_connection_ignores_empty_close(tmp_path: Path) -> None:
+    daemon = BrokerDaemon(runtime_root=tmp_path, socket_path=tmp_path / "broker.sock")
+    connection = ChunkedConnection([])
+
+    assert daemon._handle_connection(connection) is None
+    assert connection.sent == b""
+    assert not daemon.status_snapshot_path.exists()

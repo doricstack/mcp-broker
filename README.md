@@ -82,7 +82,8 @@ See [docs/context-reduction-measurement.md](docs/context-reduction-measurement.m
 - Renders MCP client config entries with dry-run, backup, and rollback.
 - Provides LaunchAgent install and uninstall flows for macOS.
 - Provides Linux systemd user-service render, install, unload, and removal flows.
-- Provides Windows PowerShell Scheduled Task render, install, and removal flows.
+- Provides Windows PowerShell Scheduled Task render, install, and removal flows;
+  the daemon itself is POSIX only, so Windows startup is unsupported for now.
 - Includes unit, journey, live, and e2e tests through Makefile targets.
 
 Core differentiators:
@@ -357,6 +358,7 @@ Supported concepts:
 - `result_budget_chars` sends `mcp-broker/result_budget_chars` in the `_meta` of every forwarded `tools/call`, so upstreams can size answers for the client. See [docs/add-profile.md](docs/add-profile.md#result-size-settings).
 - `mcp_allowed_servers` renders client settings for MCP clients that require an explicit server allowlist.
 - `allow_mutating_upstreams` is required before a mutating upstream can be exposed.
+- `call_guard` runs your own program before each tool call to an upstream and refuses the call unless it exits 0. See [docs/safety.md](docs/safety.md#call-guard).
 - `shared` mode reuses one upstream process where shared account state is acceptable.
 - `per_session` mode isolates upstream state per client session.
 - `per_call` mode starts a fresh stdio process for each tool call or tool-list operation, then stops that process before returning.
@@ -461,8 +463,13 @@ path before applying the service.
 
 ## Windows
 
-Windows startup uses PowerShell Scheduled Task commands with the same runtime
-root and config path contract:
+The daemon is POSIX only. `mcp_broker.daemon` imports `fcntl` at module level
+for its lock, and Windows has no `fcntl`, so the daemon cannot start there.
+Windows startup is unsupported until that lock has a Windows path.
+
+The PowerShell Scheduled Task commands render and register a task with the
+same runtime root and config path contract, but the task they register cannot
+start a working daemon yet:
 
 ```bash
 make windows-install

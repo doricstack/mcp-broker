@@ -47,6 +47,15 @@ class StdioUpstreamClosed(StdioUpstreamError):
     """Raised to a request on a client closed for good, before anything is sent."""
 
 
+class StdioUpstreamExited(StdioUpstreamError):
+    """Raised when the child is gone or the pipe it answers on is closed.
+
+    A plain StdioUpstreamError can mean the upstream answered with its own
+    error, which leaves a healthy child serving; this subclass is only for the
+    transport failures where the next call has to start a fresh child.
+    """
+
+
 class StdioUpstreamLifecycleMixin:
     # Host members provided by the concrete StdioUpstreamProcess; declared for the
     # type checker only (never executed at runtime).

@@ -36,10 +36,17 @@ def main(
             broker_config=_broker_config_for_serve(args.config),
         )
         previous = signal.signal(signal.SIGTERM, _sigterm_handler(daemon))
+        # A launcher can hand this down ignored. The kernel then discards every
+        # child's exit status, and a call guard's answer is an exit status.
+        ignored_children = signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN
+        if ignored_children:
+            signal.signal(signal.SIGCHLD, signal.SIG_DFL)
         try:
             daemon.serve_forever()
         finally:
             signal.signal(signal.SIGTERM, previous)
+            if ignored_children:
+                signal.signal(signal.SIGCHLD, signal.SIG_IGN)
         return 0
     active_request = request_fn if callable(request_fn) else _client_request
     response = active_request(socket_path, _broker_method_for_command(args.command))

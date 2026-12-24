@@ -8,9 +8,12 @@ use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const MAX_FRAME_BYTES: usize = 16_777_216;
+// Matches DEFAULT_SOCKET_MAX_RESPONSE_BYTES in src/mcp_broker/schema.py (32 MiB).
+const MAX_FRAME_BYTES: usize = 33_554_432;
+// Bounds elicitation reply / EOF writes so a stalled daemon cannot block stdio.
+const ELICITATION_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 // ---------------------------------------------------------------------------
 // Minimal RFC 8259 JSON value, parser, and compact serializer (std only)
@@ -139,6 +142,7 @@ fn write_json_string(s: &str, out: &mut String) {
 }
 
 struct JsonParser<'a> {
+    input: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -146,6 +150,7 @@ struct JsonParser<'a> {
 impl<'a> JsonParser<'a> {
     fn new(input: &'a str) -> Self {
         Self {
+            input,
             bytes: input.as_bytes(),
             pos: 0,
         }
@@ -312,10 +317,15 @@ impl<'a> JsonParser<'a> {
             } else if b < 0x20 {
                 return Err(());
             } else {
-                let rest = std::str::from_utf8(&self.bytes[self.pos..]).map_err(|_| ())?;
-                let ch = rest.chars().next().ok_or(())?;
-                out.push(ch);
-                self.pos += ch.len_utf8();
+                let start = self.pos;
+                while self.pos < self.bytes.len() {
+                    let cur = self.bytes[self.pos];
+                    if cur == b'"' || cur == b'\\' || cur < 0x20 {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                out.push_str(&self.input[start..self.pos]);
             }
         }
         Err(())
@@ -642,6 +652,9 @@ fn read_line_bounded<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
             "Broker response exceeds message size limit",
         ));
     }
+    if !buf.ends_with(b"\n") {
+        return Ok(None);
+    }
     Ok(Some(buf))
 }
 
@@ -667,17 +680,22 @@ fn forward_payload(
             .read(&mut chunk)
             .map_err(|_| format!("broker socket unavailable: {}", socket_path.display()))?;
         if n == 0 {
-            break;
+            return Ok(Vec::new());
         }
-        response.extend_from_slice(&chunk[..n]);
-        if response.len() > MAX_FRAME_BYTES {
+        let slice = &chunk[..n];
+        let newline = slice.iter().position(|&b| b == b'\n');
+        let piece = match newline {
+            Some(pos) => &slice[..=pos],
+            None => slice,
+        };
+        if response.len() + piece.len() > MAX_FRAME_BYTES {
             return Err("Broker response exceeds message size limit".to_string());
         }
-        if chunk[n - 1] == b'\n' {
-            break;
+        response.extend_from_slice(piece);
+        if newline.is_some() {
+            return Ok(response);
         }
     }
-    Ok(response)
 }
 
 // ---------------------------------------------------------------------------
@@ -687,6 +705,7 @@ fn forward_payload(
 struct PendingEntry {
     conn_id: u64,
     stream: UnixStream,
+    deadline: Instant,
 }
 
 struct PendingState {
@@ -709,7 +728,25 @@ impl RelayShared {
         let _ = out.flush();
     }
 
-    fn send_closed(&self, stream: &mut UnixStream, request_id: &str) {
+    fn write_bounded(&self, stream: &mut UnixStream, data: &[u8], deadline: Instant) {
+        let mut written = 0;
+        while written < data.len() {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return;
+            };
+            if remaining.is_zero() || stream.set_write_timeout(Some(remaining)).is_err() {
+                return;
+            }
+            match stream.write(&data[written..]) {
+                Ok(0) => return,
+                Ok(n) => written += n,
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return,
+            }
+        }
+    }
+
+    fn send_closed(&self, stream: &mut UnixStream, request_id: &str, deadline: Instant) {
         let payload = JsonValue::Object(vec![
             ("jsonrpc".to_string(), JsonValue::String("2.0".to_string())),
             ("id".to_string(), JsonValue::String(request_id.to_string())),
@@ -724,7 +761,7 @@ impl RelayShared {
                 ]),
             ),
         ]);
-        let _ = stream.write_all(&encode_json_line(&payload));
+        self.write_bounded(stream, &encode_json_line(&payload), deadline);
     }
 
     fn route_reply(&self, response: &JsonValue) {
@@ -732,9 +769,12 @@ impl RelayShared {
             Some(id) => id,
             None => return,
         };
-        let mut guard = self.state.lock().unwrap();
-        if let Some(mut entry) = guard.pending.remove(request_id) {
-            let _ = entry.stream.write_all(&encode_json_line(response));
+        let entry = {
+            let mut guard = self.state.lock().unwrap();
+            guard.pending.remove(request_id)
+        };
+        if let Some(mut entry) = entry {
+            self.write_bounded(&mut entry.stream, &encode_json_line(response), entry.deadline);
         }
     }
 }
@@ -800,9 +840,11 @@ fn exchange_multiplexed_inner(
         let response = parse_json_bytes(&payload).unwrap_or_else(|| JsonValue::Object(Vec::new()));
         if response.get("method").and_then(|v| v.as_str()) == Some("elicitation/create") {
             if let Some(elicit_id) = response.get("id").and_then(|v| v.as_str()) {
+                let deadline = Instant::now() + ELICITATION_WRITE_TIMEOUT;
                 let mut guard = shared.state.lock().unwrap();
                 if guard.eof {
-                    shared.send_closed(&mut write_stream, elicit_id);
+                    drop(guard);
+                    shared.send_closed(&mut write_stream, elicit_id, deadline);
                     continue;
                 }
                 let cloned = write_stream.try_clone().map_err(|e| e.to_string())?;
@@ -811,6 +853,7 @@ fn exchange_multiplexed_inner(
                     PendingEntry {
                         conn_id,
                         stream: cloned,
+                        deadline,
                     },
                 );
                 drop(guard);
@@ -819,10 +862,11 @@ fn exchange_multiplexed_inner(
             }
         }
         let valid_version = response.get("jsonrpc").and_then(|v| v.as_str()) == Some("2.0");
-        let id_matches = response.get("id") == Some(request_id);
         let has_method = response.contains_key("method");
         let has_result = response.contains_key("result");
         let has_error = response.contains_key("error");
+        let id_matches = response.get("id") == Some(request_id)
+            || (response.get("id") == Some(&JsonValue::Null) && has_error);
         if !valid_version || !id_matches || has_method || (has_result == has_error) {
             return Err("Broker returned an invalid response".to_string());
         }
@@ -904,6 +948,32 @@ fn run_stdio(args: CliArgs) -> Result<(), String> {
             }
         };
 
+        if response.is_empty() {
+            if request.contains_key("id") {
+                let err_resp = JsonValue::Object(vec![
+                    ("jsonrpc".to_string(), JsonValue::String("2.0".to_string())),
+                    (
+                        "id".to_string(),
+                        request.get("id").cloned().unwrap_or(JsonValue::Null),
+                    ),
+                    (
+                        "error".to_string(),
+                        JsonValue::Object(vec![
+                            ("code".to_string(), JsonValue::Number("-32000".to_string())),
+                            (
+                                "message".to_string(),
+                                JsonValue::String(
+                                    "Broker closed before returning a response".to_string(),
+                                ),
+                            ),
+                        ]),
+                    ),
+                ]);
+                shared.write_stdout(&encode_json_line(&err_resp));
+            }
+            continue;
+        }
+
         if method == Some("initialize") {
             let parsed_resp =
                 parse_json_bytes(&response).unwrap_or_else(|| JsonValue::Object(Vec::new()));
@@ -925,12 +995,13 @@ fn run_stdio(args: CliArgs) -> Result<(), String> {
         }
     }
 
-    {
+    let pending: Vec<(String, PendingEntry)> = {
         let mut guard = shared.state.lock().unwrap();
         guard.eof = true;
-        for (request_id, mut entry) in guard.pending.drain() {
-            shared.send_closed(&mut entry.stream, &request_id);
-        }
+        guard.pending.drain().collect()
+    };
+    for (request_id, mut entry) in pending {
+        shared.send_closed(&mut entry.stream, &request_id, entry.deadline);
     }
 
     for handle in workers {

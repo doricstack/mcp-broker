@@ -1,0 +1,105 @@
+{
+  "direct_session.jsonl": {
+    "shape": "claude",
+    "calls": 4,
+    "total_prompt_tokens": 430413,
+    "total_output_tokens": 2673,
+    "cache_read_tokens": 273584,
+    "max_prompt_tokens": 116848,
+    "min_prompt_tokens": 92001,
+    "compactions": 1,
+    "steps": [
+      {
+        "input_tokens": 2,
+        "cache_read_input_tokens": 26579,
+        "cache_creation_input_tokens": 65420,
+        "output_tokens": 272
+      },
+      {
+        "input_tokens": 2,
+        "cache_read_input_tokens": 106928,
+        "cache_creation_input_tokens": 1134,
+        "output_tokens": 512
+      },
+      {
+        "input_tokens": 2,
+        "cache_read_input_tokens": 26579,
+        "cache_creation_input_tokens": 86919,
+        "output_tokens": 97
+      },
+      {
+        "input_tokens": 2,
+        "cache_read_input_tokens": 113498,
+        "cache_creation_input_tokens": 3348,
+        "output_tokens": 1792
+      }
+    ]
+  },
+  "program_session.jsonl": {
+    "shape": "codex",
+    "calls": 11,
+    "total_prompt_tokens": 2990207,
+    "total_output_tokens": 13920,
+    "cache_read_tokens": 2731264,
+    "max_prompt_tokens": 282274,
+    "min_prompt_tokens": 258308,
+    "compactions": 0,
+    "steps": [
+      {
+        "input_tokens": 258308,
+        "cached_input_tokens": 257024,
+        "output_tokens": 73
+      },
+      {
+        "input_tokens": 264707,
+        "cached_input_tokens": 258176,
+        "output_tokens": 5542
+      },
+      {
+        "input_tokens": 270459,
+        "cached_input_tokens": 270080,
+        "output_tokens": 86
+      },
+      {
+        "input_tokens": 272017,
+        "cached_input_tokens": 270336,
+        "output_tokens": 686
+      },
+      {
+        "input_tokens": 272749,
+        "cached_input_tokens": 272512,
+        "output_tokens": 145
+      },
+      {
+        "input_tokens": 272906,
+        "cached_input_tokens": 272768,
+        "output_tokens": 311
+      },
+      {
+        "input_tokens": 273405,
+        "cached_input_tokens": 273024,
+        "output_tokens": 70
+      },
+      {
+        "input_tokens": 273487,
+        "cached_input_tokens": 273280,
+        "output_tokens": 97
+      },
+      {
+        "input_tokens": 273867,
+        "cached_input_tokens": 28288,
+        "output_tokens": 65
+      },
+      {
+        "input_tokens": 276028,
+        "cached_input_tokens": 273792,
+        "output_tokens": 6099
+      },
+      {
+        "input_tokens": 282274,
+        "cached_input_tokens": 281984,
+        "output_tokens": 746
+      }
+    ]
+  }
+}

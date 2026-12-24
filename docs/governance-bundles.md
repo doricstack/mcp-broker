@@ -99,6 +99,14 @@ The composer reports:
 - `conflicts`: paths where a later layer replaced an earlier value
 - `changed_runtime_state: false`
 
+An upstream's `call_guard` is the exception to later-layer-wins. A later layer
+may add one or repeat it unchanged. A layer that would change or remove one, or
+replace the upstream that holds it, fails the composition. So does a layer that
+changes that upstream's `tool_prefix`, `command` or `args`, or that adds or
+changes another upstream with the same prefix, or the same `command` and `args`,
+without the same guard.
+Commands are compared as written.
+
 Dry-run composition:
 
 ```bash

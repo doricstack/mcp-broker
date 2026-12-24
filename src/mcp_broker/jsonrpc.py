@@ -10,6 +10,15 @@ from typing import Any
 JsonValue = dict[str, Any] | list[Any] | str | int | float | bool | None
 
 
+def payload_shape_error(data: Any) -> str | None:
+    """Why ``data`` cannot be one JSON-RPC request, or None when it is an object."""
+    if isinstance(data, list):
+        return "json-rpc batches are not supported"
+    if not isinstance(data, dict):
+        return "json-rpc payload must be an object"
+    return None
+
+
 @dataclass(frozen=True)
 class JsonRpcRequest:
     method: str
@@ -27,10 +36,9 @@ class JsonRpcRequest:
 
     @classmethod
     def from_mapping(cls, data: Any) -> "JsonRpcRequest":
-        if isinstance(data, list):
-            raise ValueError("json-rpc batches are not supported")
-        if not isinstance(data, dict):
-            raise ValueError("json-rpc payload must be an object")
+        shape_error = payload_shape_error(data)
+        if shape_error is not None:
+            raise ValueError(shape_error)
         if data.get("jsonrpc") != "2.0":
             raise ValueError("jsonrpc must be 2.0")
         method = data.get("method")

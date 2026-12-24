@@ -485,7 +485,7 @@ def test_client_main_expands_environment_in_socket_path(
     assert result == 0
 
 
-def test_client_shim_reads_response_until_socket_closes(tmp_path: Path) -> None:
+def test_an_unterminated_response_at_close_is_not_a_response(tmp_path: Path) -> None:
     from mcp_broker.client import ClientShim
 
     socket_path = _socket_path(tmp_path)
@@ -493,7 +493,45 @@ def test_client_shim_reads_response_until_socket_closes(tmp_path: Path) -> None:
     with FakeBrokerSocket(socket_path, b'{"partial":true}'):
         response = ClientShim(socket_path=socket_path).forward_payload(b"{}\n")
 
-    assert response == b'{"partial":true}'
+    assert response == b"", "a tail with no newline is not a response"
+
+
+def test_client_shim_keeps_a_complete_response_before_a_close(tmp_path: Path) -> None:
+    """The answer ends at the newline; what follows it before the close is no
+    part of it. Handing the tail on would put the next answer on its line."""
+    from mcp_broker.client import ClientShim
+
+    socket_path = _socket_path(tmp_path)
+
+    with FakeBrokerSocket(
+        socket_path, b'{"jsonrpc":"2.0","id":"one","result":{}}\n{"tail":true}'
+    ):
+        response = ClientShim(socket_path=socket_path).forward_payload(b"{}\n")
+
+    assert response == b'{"jsonrpc":"2.0","id":"one","result":{}}\n'
+
+
+def test_client_shim_run_stdio_writes_no_partial_line_for_a_truncated_answer(
+    tmp_path: Path,
+) -> None:
+    """A truncated answer is never written as the tail the shim held, which
+    would put the next answer on its line. The request carries an id, so it
+    gets the same -32000 the elicitation path answers when the daemon closes
+    mid-answer, as one complete line."""
+    from io import BytesIO
+
+    from mcp_broker.client import ClientShim
+
+    socket_path = _socket_path(tmp_path)
+    stdin = BytesIO(b'{"jsonrpc":"2.0","id":"stdio","method":"initialize"}\n')
+    stdout = BytesIO()
+
+    with FakeBrokerSocket(socket_path, b'{"jsonrpc":"2.0","id":"stdio","result":'):
+        ClientShim(socket_path=socket_path).run_stdio(stdin, stdout)
+
+    assert json.loads(stdout.getvalue()) == {"jsonrpc": "2.0", "id": "stdio", "error": {
+        "code": -32000, "message": "Broker closed before returning a response"}}
+    assert stdout.getvalue().count(b"\n") == 1
 
 
 class FakeBrokerSocket:

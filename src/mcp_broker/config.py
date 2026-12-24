@@ -36,6 +36,7 @@ from mcp_broker.config_identity import (
 from mcp_broker.schema import (
     AuthProbePolicy,
     AuthRepairPolicy,
+    CallGuardPolicy,
     DEFAULT_CPU_WATCHDOG_PERCENT,
     DEFAULT_CPU_WATCHDOG_SECONDS,
     DEFAULT_IDLE_TIMEOUT_SECONDS,
@@ -260,6 +261,7 @@ class UpstreamConfig:
     resources: ResourcePolicy = field(default_factory=ResourcePolicy)
     auth_repair: AuthRepairPolicy | None = None
     auth_probe: AuthProbePolicy | None = None
+    call_guard: CallGuardPolicy | None = None
     smoke: SmokeProbe | None = None
 
     @classmethod
@@ -350,6 +352,7 @@ class UpstreamConfig:
                 data.get("auth_probe"),
                 runtime=runtime,
             ),
+            call_guard=_parse_call_guard(name, data),
             smoke=SmokeProbe.from_mapping(f"upstreams.{name}.smoke", data.get("smoke")),
         )
 
@@ -642,6 +645,22 @@ def _parse_auth_probe(
         required_fields=policy.required_fields,
         refresh_token_expiry_field=policy.refresh_token_expiry_field,
     )
+
+
+def _parse_call_guard(name: str, data: dict[str, Any]) -> CallGuardPolicy | None:
+    # Only an absent key means no guard. A key with an empty value is an error.
+    if "call_guard" not in data:
+        return None
+    path = f"upstreams.{name}.call_guard"
+    policy = CallGuardPolicy.from_mapping(path, data["call_guard"])
+    # The daemon's environment and home only. A runtime value is config, so
+    # another layer could change it and swap the program behind the guard.
+    command = tuple(_expand_text(part) for part in policy.command)
+    if any("{runtime." in part for part in command):
+        raise ValueError(f"{path}.command may not use {{runtime...}} values")
+    if not Path(command[0]).is_absolute():
+        raise ValueError(f"{path}.command must start with an absolute program path")
+    return CallGuardPolicy(command=command, timeout_seconds=policy.timeout_seconds)
 
 
 def _parse_env_files(path: str, value: Any, *, runtime: RuntimeConfig) -> dict[str, Path]:

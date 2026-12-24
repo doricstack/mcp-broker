@@ -6,11 +6,29 @@ both mutation consumers ignore it, so those records neither exclude a file nor
 excuse a survivor. A new exemption requires fresh evidence and independent
 review before it becomes an active table row.
 
+An equivalence row becomes active only when an independent registered reviewer
+signs its sign-off column in one fixed shape: `"Signed off by <Name>, YYYY-MM-DD"`
+or `"Approved by <Name>, YYYY-MM-DD"` - one to four capitalized ASCII name words,
+a comma, a real ISO date, nothing after the date, and no negating or placeholder
+word. Only the bare reason word `equivalent` (case-insensitive) excuses a
+survivor, and only for the specific mutant IDs written in the row's line-range
+column (for example `_read_frame__mutmut_11`), never callable-wide and never from
+IDs mentioned only in the explanation. Pending equivalence rows excuse nothing
+and are reported by name in the gate's output (`pending_rows`). Cells split on
+unescaped pipes only (`\|` stays inside its cell); malformed rows, rows outside a
+GFM table body, rows without a 64-character SHA-256 in the signature cell, and
+rows naming missing or unreadable source files are reported as unusable rather
+than silently dropped. A document holding a raw-HTML block start, an HTML
+comment, an indented fence, a fence inside a list or block quote, or a footnote
+definition is refused whole and reported; fenced code blocks leave blank
+boundaries, a leading byte order mark is dropped, and GFM table whitespace,
+delimiter, and lazy-continuation rules apply.
+
 ## Active exemptions
 
 | file | line range | reason class | tool signature | explanation | advisor sign-off |
 |---|---|---|---|---|---|
-| `src/mcp_broker/config_keys.py` | whole file | tool-incompatible, module-scope constants with no callable | mutmut 3.7.0; SHA-256 `21d6727707d8fe905b79e798d909f287ed90f4f4f87be33bb6262b20ec5acdc3` | The module defines no function and no class: it holds regex patterns, frozensets and constant assignments only. mutmut 3.7.0 pools a mutation by its containing top-level function and never writes a module-level one (`group_by_top_level_node` keeps only mutations under a `cst.FunctionDef`), so a slice over this file generates 177 mutations and writes zero of them; the run stops with "could not find any test case for any mutant" after the selected tests pass. The constants stay asserted through the config, schema and HTTP header tests that consume them. | Approved 2026-11-28 by independent mutation review against the hash and engine above; source or engine version drift invalidates it. |
+| `src/mcp_broker/config_keys.py` | whole file | tool-incompatible, module-scope constants with no callable | mutmut 3.7.0; SHA-256 `c177b6de5f67faf02954038809678bf810ab084607e249f5cad6340ac1992a9d` | The module defines no function and no class: it holds regex patterns, frozensets and constant assignments only. mutmut 3.7.0 pools a mutation by its containing top-level function and never writes a module-level one (`group_by_top_level_node` keeps only mutations under a `cst.FunctionDef`), so a slice over this file generates 177 mutations and writes zero of them; the run stops with "could not find any test case for any mutant" after the selected tests pass. The constants stay asserted through the config, schema and HTTP header tests that consume them. | Approved 2026-11-28 by independent mutation review against the hash and engine above (re-bound 2026-12-14 after adding `shared_idle_timeout_seconds` to `BROKER_KEYS` with no callables; re-bound 2026-12-23 after adding `call_guard` to `UPSTREAM_KEYS` with no callables); source or engine version drift invalidates it. |
 | `src/mcp_broker/upstream_protocols.py` | whole file | tool-incompatible, typing-only Protocol declarations | mutmut 3.7.0; SHA-256 `3e909bc0cdcce8ff85ad368758b53fdfd7cccd6b025e96c110d0555197b29cfd` | The module holds two Protocol classes, one class-level annotation, and method and property bodies that are `...`: no executable statement for the engine to change. mutmut 3.7.0 generates 0 mutants for the file, against 695 for `governance_pull.py` in the same run, so the count is not a broken generator. | Approved 2026-12-01 by independent mutation review against the hash and engine above; source or engine version drift invalidates it. |
 
 ## Historical and pending evidence

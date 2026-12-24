@@ -87,7 +87,7 @@ Required result:
 - The smoke path does not write client config.
 - The daemon can start, answer, and stop through Makefile targets.
 - The release smoke starts from a clean tree, uses `make config-init`, and proves the public example does not need private paths.
-- Startup service dry-runs pass for macOS LaunchAgent, Linux systemd, and Windows Scheduled Task paths.
+- Startup service dry-runs pass for macOS LaunchAgent and Linux systemd paths. The Windows Scheduled Task dry-run renders a plan only: Windows startup is unsupported until the daemon's lock has a Windows path.
 - Linux container smoke and Windows PowerShell dry-run smoke pass when Docker and PowerShell are available.
 
 ## Config Dry Run

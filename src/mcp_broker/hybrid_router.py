@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping, Protocol
 
 from mcp_broker.broker import BrokerCore, BrokerToolError, ToolCaller
+from mcp_broker.call_guard import confirm_call
 from mcp_broker.config import STATELESS_TAG, BrokerSettings, UpstreamConfig
 from mcp_broker.profiles import ToolExposureProfile
 from mcp_broker.quota_policy import QuotaPolicyError, decide_quota
@@ -99,6 +100,12 @@ class HybridToolRouter:
             upstream_id=upstream.name,
             tool_name=advertised_name,
             quota_snapshot=quota_snapshot,
+        )
+        confirm_call(
+            upstream,
+            upstream_tool_name,
+            arguments,
+            separator=self._settings.tool_namespace_separator,
         )
         worker_response = self._shared_worker.call_tool(
             tenant_context=tenant_context,

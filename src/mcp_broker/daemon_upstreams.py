@@ -8,6 +8,7 @@ import uuid
 from typing import TYPE_CHECKING, Callable
 
 from mcp_broker.broker import BrokerToolError
+from mcp_broker.call_guard import confirm_call
 from mcp_broker.daemon_helpers import (
     result_matches_auth_repair,
     stdio_client_key,
@@ -91,6 +92,7 @@ class BrokerDaemonUpstreamMixin:
     ) -> dict[str, object]:
         assert self.broker_config is not None
         upstream = self.broker_config.upstreams[upstream_name]
+        self._confirm_call(upstream, tool_name, arguments)
         if upstream.transport in {"http", "sse"}:
             return self._call_http_upstream(
                 upstream_name,
@@ -105,6 +107,18 @@ class BrokerDaemonUpstreamMixin:
             timeout_seconds,
             session_id=session_id,
             session_context=session_context,
+        )
+
+    def _confirm_call(
+        self, upstream: UpstreamConfig, tool_name: str, arguments: dict[str, object]
+    ) -> None:
+        """The one gate every tool call passes on its way to an upstream client."""
+        assert self.broker_config is not None
+        confirm_call(
+            upstream,
+            tool_name,
+            arguments,
+            separator=self.broker_config.broker.tool_namespace_separator,
         )
 
     def _call_stdio_upstream(
@@ -212,10 +226,12 @@ class BrokerDaemonUpstreamMixin:
         repair = upstream.auth_repair
         assert repair is not None
         self._record_auth_repair_attempt(upstream_name)
+        repair_arguments = repair.arguments or {}
         try:
+            self._confirm_call(upstream, repair.tool, repair_arguments)
             repair_result = client.call_tool(
                 repair.tool,
-                repair.arguments or {},
+                repair_arguments,
                 timeout_seconds=repair.timeout_seconds,
             )
             if not repair.retry_original:
@@ -224,6 +240,8 @@ class BrokerDaemonUpstreamMixin:
                     return repair_result
                 self._record_auth_repair_success(upstream_name)
                 return repair_result
+            # A repair can take minutes, so the second send is asked about again.
+            self._confirm_call(upstream, tool_name, arguments)
             # The upstream gets the original call a second time, so the log says so.
             # A log that cannot be written does not undo a repair that worked.
             try:

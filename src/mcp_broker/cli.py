@@ -18,7 +18,6 @@ from mcp_broker.bundle_loader import main as bundle_loader_main
 from mcp_broker.config import BrokerConfig
 from mcp_broker.config_layers import main as config_layers_main
 from mcp_broker.config_render import main as config_render_main
-from mcp_broker.daemon import BrokerDaemon, BrokerDaemonError, main as daemon_main
 from mcp_broker.deployments import main as deployments_main
 from mcp_broker.cli_fleet_status import add_fleet_status_parser
 from mcp_broker.cli_governance import add_governance_parser
@@ -30,6 +29,25 @@ from mcp_broker.service_templates import main as service_templates_main
 
 DaemonRunner = Callable[[Sequence[str] | None], int]
 RenderRunner = Callable[[Sequence[str] | None], int]
+
+_DAEMON_ATTRIBUTES = frozenset({"BrokerDaemon", "BrokerDaemonError", "daemon_main"})
+
+
+def __getattr__(name: str) -> object:
+    """The daemon's names, loaded on first use.
+
+    ``mcp_broker.daemon`` imports ``fcntl``, which Windows lacks and the
+    service plan never needs. The names stay addressable as module attributes,
+    so the commands resolve them and a test can still replace one, while the
+    import itself waits for a command that runs a daemon.
+    """
+    if name in _DAEMON_ATTRIBUTES:
+        from mcp_broker import daemon
+
+        # This module has always called the daemon's entry point daemon_main;
+        # the daemon module names it main.
+        return daemon.main if name == "daemon_main" else getattr(daemon, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -190,7 +208,7 @@ def _add_break_glass_parser(
     create_parser.add_argument("--reason", required=True)
     create_parser.add_argument("--operator", required=True)
     create_parser.add_argument("--expires-at", required=True)
-    create_parser.add_argument("--bypass-policy", action="append", required=True, default=[])
+    create_parser.add_argument("--bypass-policy", action="append", required=True)
     create_parser.set_defaults(handler=handle_break_glass)
     status_parser = break_glass_subparsers.add_parser(
         "status",
@@ -386,6 +404,10 @@ def daemon_argv(
 
 
 def handle_daemon(args: argparse.Namespace) -> int:
+    # Resolved through the module, so a replaced name is the one called and the
+    # daemon is imported only by a command that runs one.
+    daemon_main = getattr(sys.modules[__name__], "daemon_main")
+
     return daemon_main(
         daemon_argv(
             command=args.command,
@@ -455,6 +477,9 @@ def stdio_main(argv: Sequence[str] | None = None) -> int:
         sys.stderr.write(f"missing config: {config_path}\n")
         return 1
 
+    # The daemon imports fcntl, which Windows lacks; only this command runs one.
+    BrokerDaemon = getattr(sys.modules[__name__], "BrokerDaemon")
+
     daemon = BrokerDaemon(
         runtime_root=runtime_root,
         socket_path=socket_path,
@@ -492,10 +517,11 @@ def _stdio_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _start_stdio_daemon(daemon: BrokerDaemon) -> tuple[BrokerDaemon | None, str | None]:
+def _start_stdio_daemon(daemon: "BrokerDaemon") -> tuple["BrokerDaemon | None", str | None]:
+    daemon_error = getattr(sys.modules[__name__], "BrokerDaemonError")
     try:
         daemon.start()
-    except BrokerDaemonError as exc:
+    except daemon_error as exc:
         message = str(exc)
         if "broker daemon already running" in message:
             return None, None
@@ -631,7 +657,7 @@ def handle_runtime_bootstrap(args: argparse.Namespace) -> int:
     argv = [args.bootstrap_command, "--state-dir", str(args.state_dir.expanduser())]
     if getattr(args, "metadata", None) is not None:
         argv.extend(["--metadata", str(args.metadata.expanduser())])
-    if getattr(args, "approved", False):
+    if getattr(args, "approved", None):
         argv.append("--approved")
     return bootstrap_transactions_main(argv)
 

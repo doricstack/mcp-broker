@@ -183,6 +183,8 @@ class BrokerDaemonHealthMixin:
                 environ=os.environ,
             )
             snapshot = _merge_passive_auth_probe(snapshot, probe)
+            if self.broker_config.upstreams[upstream_name].call_guard is not None:
+                snapshot = snapshot | {"call_guard": True}
         stats = self._auth_repair_stats.get(upstream_name)
         if stats is None:
             return snapshot
