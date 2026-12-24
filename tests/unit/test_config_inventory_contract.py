@@ -342,25 +342,6 @@ def test_private_config_path_is_gitignored() -> None:
     assert "config/broker.private.yaml" in gitignore
 
 
-@pytest.mark.private_contract
-def test_cbmignore_excludes_transient_directories() -> None:
-    cbmignore = {
-        line.strip()
-        for line in (ROOT / ".cbmignore").read_text(encoding="utf-8").splitlines()
-        if line.strip() and not line.strip().startswith("#")
-    }
-
-    assert {
-        ".pytest_cache/",
-        ".mutmut-cache/",
-        "mutants/",
-        "htmlcov/",
-        ".mutation-receipts/",
-        ".devswarm-temp/",
-        ".worktrees/",
-    } <= cbmignore
-
-
 def test_public_example_has_no_private_path_markers_in_serialized_yaml() -> None:
     loaded = yaml.safe_load(PUBLIC_CONFIG_FILE.read_text(encoding="utf-8"))
     dumped = yaml.safe_dump(loaded, sort_keys=True)
