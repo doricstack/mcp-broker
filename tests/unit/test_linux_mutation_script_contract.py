@@ -2,6 +2,7 @@ from pathlib import Path
 import json
 import os
 import re
+import socket
 import subprocess
 
 import pytest
@@ -152,6 +153,53 @@ def test_linux_mutation_script_exports_container_mutants_for_debugging() -> None
     assert 'trap copy_mutants EXIT' in script
     assert "mkdir -p /mutants-output" in script
     assert 'cp -a /workspace/mutants/. /mutants-output/' in script
+
+
+def test_linux_mutation_script_export_survives_a_socket_left_in_the_workspace(
+    tmp_path: Path,
+) -> None:
+    """A socket entry must not end the export, because cp -a cannot copy one.
+
+    The workspace is where the tests run, so a killed mutant can leave a
+    socket there: the daemon binds whatever path the mutant computes, and the
+    fixture can only remove the paths it created. cp -a then fails preserving
+    times on the socket, the export aborts, and make reports a failed gate
+    after a gate that passed. The copying block is run here exactly as the
+    script writes it, against a workspace that holds a real socket.
+    """
+    script = (ROOT / "scripts" / "linux-mutation.sh").read_text(encoding="utf-8")
+    match = re.search(r"(?ms)^    copy_mutants\(\) \{\n(.*?)^    \}\n", script)
+    assert match is not None, "the script no longer defines copy_mutants"
+    source = tmp_path / "mutants"
+    destination = tmp_path / "exported"
+    (source / "src").mkdir(parents=True)
+    (source / "src" / "kept.py").write_text("VALUE = 1\n", encoding="utf-8")
+    leftover = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    cwd = os.getcwd()
+    try:
+        # A Unix socket path is capped at ~104 bytes and pytest's tmp_path is
+        # longer, so bind the short name from inside the workspace, which is
+        # also how the residue appears: relative to the run's own directory.
+        os.chdir(source)
+        leftover.bind("None")
+    finally:
+        os.chdir(cwd)
+        leftover.close()
+    os.mkfifo(source / "pipe")
+
+    body = match.group(0).replace("/workspace/mutants", str(source)).replace(
+        "/mutants-output", str(destination)
+    )
+    done = subprocess.run(
+        ["bash", "-c", "set -euo pipefail\n" + body + "copy_mutants\n"],
+        capture_output=True,
+        text=True,
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert (destination / "src" / "kept.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+    assert not (destination / "None").exists()
+    assert not (destination / "pipe").exists()
 
 
 def test_linux_mutation_script_can_restrict_paths_to_mutate_inside_container() -> None:
@@ -364,3 +412,164 @@ def test_maintainer_release_mutation_uses_scoped_release_target() -> None:
         "_maintainer-release-gate-mutation:", maxsplit=1
     )[1]
     assert "_release-gate-mutation-run" in maintainer_block
+
+
+def _container_block() -> str:
+    script = (ROOT / "scripts" / "linux-mutation.sh").read_text(encoding="utf-8")
+    start = script.index("  bash -lc '")
+    end = script.index("\n  ' 2>&1 | if")
+    return script[start:end]
+
+
+def test_a_failed_container_keeps_its_failure_and_writes_no_report() -> None:
+    """The block after the run hands its status to nothing that can turn it into a pass.
+
+    The decision itself, and the report it may write, is executed for real by
+    tests/unit/test_empty_mutant_slice_contract.py; here the wiring is read, so
+    a shell path that writes its own report cannot slip in beside it.
+    """
+    block = _container_block()
+
+    assert "$MCP_BROKER_CONTAINER_STATS" in block
+    writes = [
+        line
+        for line in block.splitlines()
+        if re.search(r">\s*\"?[^\s\"]*mutation_stats\.json", line)
+    ]
+    assert writes == [], "the only writer of the report is the settle"
+
+
+def test_the_pipeline_statuses_survive_both_assignments() -> None:
+    """Reading PIPESTATUS twice is not two reads: the first assignment replaces
+    it, and under ``set -u`` the second read aborts every container run. The
+    captured array is run here as the container runs it."""
+    lines = [
+        line.strip()
+        for line in _container_block().splitlines()
+        if re.match(r"\s*(statuses|run_status|log_status)=", line)
+    ]
+
+    completed = subprocess.run(
+        ["bash", "-c", (
+            "set -euo pipefail\n"
+            "set +e\n"
+            "false | tee /dev/null\n"
+            + "\n".join(lines)
+            + "\nset -e\n"
+            + '[[ "$run_status" -eq 1 ]]\n[[ "$log_status" -eq 0 ]]\n'
+        )],
+        capture_output=True,
+        text=True,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+
+
+def test_the_stats_path_the_gate_names_is_the_one_that_is_mounted(
+    tmp_path: Path,
+) -> None:
+    """`make mutation-linux` takes the report path from MUTATION_STATS_JSON.
+
+    The derivation runs here, not just its text: a relative path is made
+    absolute under the repository root, and the path the script prints as
+    ``stats=`` is the one it mounted. The mount and the container path are
+    derived from the same value, so a gate naming a per-slice scratch file
+    gets its report there."""
+    script = (ROOT / "scripts" / "linux-mutation.sh").read_text(encoding="utf-8")
+    lines = script.splitlines()
+    start = next(
+        index
+        for index, line in enumerate(lines)
+        if line.startswith('STATS_PATH="${MUTATION_STATS_JSON')
+    )
+    end = next(
+        index
+        for index, line in enumerate(lines)
+        if line.startswith("CONTAINER_STATS=")
+    )
+    printed = next(line for line in lines if "linux_mutation=true" in line)
+    derivation = "\n".join(
+        ['ROOT="$1"', 'IMAGE="test-image"', 'LOG_PATH="$ROOT/log"']
+        + lines[start : end + 1]
+        + [
+            'printf "derived=%s|%s|%s\\n" "$STATS_DIR" "$STATS_NAME" "$CONTAINER_STATS"',
+            printed,
+        ]
+    )
+
+    relative = subprocess.run(
+        ["bash", "-c", derivation, "bash", str(tmp_path)],
+        env={**os.environ, "MUTATION_STATS_JSON": "var/quality/scratch/slice.json"},
+        capture_output=True,
+        text=True,
+    )
+    absolute_path = tmp_path / "absolute" / "slice.json"
+    absolute = subprocess.run(
+        ["bash", "-c", derivation, "bash", str(tmp_path)],
+        env={**os.environ, "MUTATION_STATS_JSON": str(absolute_path)},
+        capture_output=True,
+        text=True,
+    )
+
+    assert relative.returncode == 0, relative.stderr
+    assert absolute.returncode == 0, absolute.stderr
+    scratch = tmp_path / "var" / "quality" / "scratch" / "slice.json"
+    assert f"derived={scratch.parent}|slice.json|/output/slice.json" in relative.stdout
+    assert f"stats={scratch} log=" in relative.stdout
+    assert (
+        f"derived={absolute_path.parent}|slice.json|/output/slice.json"
+        in absolute.stdout
+    )
+    assert f"stats={absolute_path} log=" in absolute.stdout
+
+    # What the real docker invocation does with the values the derivation made.
+    assert '-v "$STATS_DIR:/output"' in script
+    assert '-e MCP_BROKER_CONTAINER_STATS="$CONTAINER_STATS"' in script
+    assert 'MUTATION_STATS_JSON="$MCP_BROKER_CONTAINER_STATS"' in script
+
+
+def test_the_empty_slice_is_settled_inside_the_container() -> None:
+    """The decision needs mutmut's metadata and its console log, both first-hand in the container.
+
+    A closed export or a partial copy cannot reach the decision, because the
+    container never exports anything to decide with: it reads the tree mutmut
+    wrote, reads the log of the run that wrote it, and settles the slice there.
+    The settle owns both the report and the status, so an explicit selector or a
+    failing test beside the stopping line cannot be read as an empty slice.
+    """
+    block = _container_block()
+    joined = " ".join(block.split())
+
+    assert "2>&1 | tee /tmp/run.log" in block
+    assert 'statuses=("${PIPESTATUS[@]}")' in block
+    assert "run_status=${statuses[0]}" in block
+    assert "log_status=${statuses[1]}" in block
+    assert "scripts/empty_mutant_slice.py settle" in joined
+    assert "--mutants /workspace/mutants" in joined
+    assert "--workspace /workspace" in joined
+    assert "--run-log /tmp/run.log" in joined
+    assert '--run-status "$run_status"' in joined
+    assert '--stats-out "$MCP_BROKER_CONTAINER_STATS"' in joined
+    assert '--selector "$MCP_BROKER_MUTATION_ARGS"' in joined, (
+        "an explicit mutant selector must never settle as empty, and the "
+        "container reads the variable it is actually handed"
+    )
+    assert "MUTATION_ARGS_VALUE" not in block, (
+        "that name exists only on the host; under set -u the settle would "
+        "abort and lose the run's status"
+    )
+    assert 'exit "$settle_status"' in block
+
+
+def test_linux_mutation_script_restores_host_ownership_on_rootful_docker() -> None:
+    """Rootful Linux Docker creates root-owned files in mounted output dirs,
+    so the script must pass host UID/GID and chown outputs in its EXIT trap."""
+    script = (ROOT / "scripts" / "linux-mutation.sh").read_text(encoding="utf-8")
+    block = _container_block()
+
+    assert 'HOST_UID="$(id -u)"' in script
+    assert 'HOST_GID="$(id -g)"' in script
+    assert '-e HOST_UID="$HOST_UID"' in script
+    assert '-e HOST_GID="$HOST_GID"' in script
+    assert 'chown -R "$HOST_UID:$HOST_GID" /mutants-output' in block
+    assert 'chown "$HOST_UID:$HOST_GID" "$MCP_BROKER_CONTAINER_STATS"' in block

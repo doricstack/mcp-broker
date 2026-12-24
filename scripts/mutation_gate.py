@@ -27,6 +27,7 @@ and it receives `MUTATION_PATHS_TO_MUTATE` and `MUTATION_TESTS_TO_RUN`.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hashlib
 import json
 import os
@@ -39,6 +40,7 @@ from pathlib import Path
 SCRIPT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPT_ROOT / "src"))
 
+from mcp_broker.mutation_carveouts import parse_registry  # noqa: E402
 from mcp_broker.mutation_scope import (  # noqa: E402
     changed_paths_from_git,
     check_contract_agreement,
@@ -77,6 +79,7 @@ HELPER_FILES = (
     "scripts/mutation_gate.py",
     "scripts/linux-mutation.sh",
     "scripts/mutation_source_archive.sh",
+    "scripts/empty_mutant_slice.py",
     "scripts/check_mutation_stats.py",
     "src/mcp_broker/__init__.py",
     "src/mcp_broker/mutation_stats.py",
@@ -84,7 +87,6 @@ HELPER_FILES = (
     "Makefile",
     "mk/config.mk",
     "mk/release.mk",
-    CARVEOUTS,
 )
 PASSING = ("green", "empty")
 
@@ -158,6 +160,38 @@ def affected_tests(repo: Path, source: str, env: dict) -> list[str]:
     return tests
 
 
+def _normalize_carveout_value(value: object) -> object:
+    if isinstance(value, (frozenset, set)):
+        items = [_normalize_carveout_value(item) for item in value]
+        return sorted(items, key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":")))
+    if isinstance(value, tuple):
+        return [_normalize_carveout_value(item) for item in value]
+    if isinstance(value, list):
+        return [_normalize_carveout_value(item) for item in value]
+    if isinstance(value, dict):
+        return {str(k): _normalize_carveout_value(v) for k, v in value.items()}
+    return value
+
+
+def slice_carveout_digest(repo: Path, source: str) -> str:
+    """SHA-256 of only this slice's entries in docs/mutation-carveouts.md (MD-RU-16)."""
+    carveouts_path = repo / CARVEOUTS
+    try:
+        rows = [
+            _normalize_carveout_value(dataclasses.asdict(row))
+            for row in parse_registry(carveouts_path)
+            if row.source_path == source
+        ]
+        whole_file = source in load_whole_file_carveouts(carveouts_path, repo_root=repo)
+        rows.sort(key=lambda r: json.dumps(r, sort_keys=True, separators=(",", ":")))
+        payload = json.dumps({"rows": rows, "whole_file": whole_file}, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    except (OSError, UnicodeDecodeError, ValueError, TypeError, KeyError, RuntimeError) as error:
+        raise GateError(
+            "cannot read carve-out registry for %s: %s" % (source, error)
+        ) from None
+
+
 def manifest(repo: Path, env: dict | None = None) -> list[dict]:
     """One slice per changed module, bound to its tests and to everything that scores it."""
     environment = dict(os.environ if env is None else env)
@@ -170,6 +204,7 @@ def manifest(repo: Path, env: dict | None = None) -> list[dict]:
             "selector": list(SELECTOR_FILES),
             "lockfile": list(LOCKFILE_FILES),
             "helpers": list(HELPER_FILES),
+            "execution_id": slice_carveout_digest(repo, source),
         }
         for source in source_files(repo)
     ]
@@ -178,6 +213,28 @@ def manifest(repo: Path, env: dict | None = None) -> list[dict]:
 def measure_command(env: dict) -> list[str]:
     override = env.get(MEASURE_ENV, "").strip()
     return ["bash", "-c", override] if override else list(DEFAULT_MEASURE)
+
+
+def slice_measure_command(
+    env: dict, entry: dict, stats: Path, mutants: Path
+) -> list[str]:
+    """The measuring command for one slice, with explicit Make CLI overrides.
+
+    Inherited GNU Make command-line overrides in MAKEFLAGS supersede
+    environment variables. Passing the gate-owned variables on Make's own
+    command line ensures the child make honors this slice's paths and scope.
+    """
+    command = measure_command(env)
+    if not env.get(MEASURE_ENV, "").strip():
+        command.extend(
+            [
+                "MUTATION_PATHS_TO_MUTATE=%s" % entry["source"][0],
+                "MUTATION_TESTS_TO_RUN=%s" % " ".join(entry["tests"]),
+                "MUTATION_STATS_JSON=%s" % stats,
+                "MUTATION_MUTANTS_DIR=%s" % mutants,
+            ]
+        )
+    return command
 
 
 def execution_identity(env: dict) -> str:
@@ -226,15 +283,71 @@ def empty_reason(source: str) -> str:
     return "mutmut generated no mutant for %s with the tests selected for it" % source
 
 
+def declared_total(stats: Path) -> int | None:
+    """The mutant count the measure command's own report declares, or None."""
+    try:
+        value = json.loads(stats.read_text(encoding="utf-8")).get("total")
+    except (OSError, ValueError, AttributeError):
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
 def measure_slice(repo: Path, entry: dict, env: dict) -> dict | None:
     """Measure one slice, or None when the run never reached its own stats gate.
 
     Red is not a failure here: a run that scored a survivor exits nonzero and still
     leaves its metadata, which is the ordinary red measurement the store records.
     Returns None only when the measurement never happened.
+
+    Paths the caller did not name are made fresh per measurement and removed
+    after: two gates running in one checkout would otherwise clear and fill the
+    same fixed paths, and each could read the other's mutants as its own.
     """
-    stats = Path(env.get(STATS_ENV) or repo / DEFAULT_STATS)
-    mutants = Path(env.get(MUTANTS_ENV) or repo / DEFAULT_MUTANTS)
+    stats_override = env.get(STATS_ENV)
+    mutants_override = env.get(MUTANTS_ENV)
+    scratch: Path | None = None
+    if stats_override and mutants_override:
+        stats = Path(stats_override)
+        mutants = Path(mutants_override)
+    else:
+        quality = repo / "var" / "quality"
+        quality.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix="mutation-gate-", dir=quality))
+        stats = Path(stats_override) if stats_override else scratch / DEFAULT_STATS.name
+        mutants = Path(mutants_override) if mutants_override else scratch / DEFAULT_MUTANTS.name
+    try:
+        return _measure_into(repo, entry, env, stats, mutants)
+    finally:
+        if scratch is not None and scratch.exists():
+            shutil.rmtree(scratch)
+
+
+def _measure_into(
+    repo: Path,
+    entry: dict,
+    env: dict,
+    stats: Path,
+    mutants: Path,
+    *,
+    digest_fn=slice_carveout_digest,
+) -> dict | None:
+    try:
+        before_carveouts = digest_fn(repo, entry["source"][0])
+    except (GateError, OSError, UnicodeDecodeError, ValueError) as error:
+        sys.stderr.write(
+            "mutation-gate: %s: carve-out registry could not be read before run: %s\n"
+            % (entry["slice_id"], error)
+        )
+        return None
+    planned_carveouts = entry.get("execution_id")
+    if planned_carveouts is not None and before_carveouts != planned_carveouts:
+        sys.stderr.write(
+            "mutation-gate: %s: carve-out entries changed since plan; it was not measured\n"
+            % entry["slice_id"]
+        )
+        return None
     try:
         stats.unlink()
     except FileNotFoundError:
@@ -245,13 +358,21 @@ def measure_slice(repo: Path, entry: dict, env: dict) -> dict | None:
         env,
         MUTATION_PATHS_TO_MUTATE=entry["source"][0],
         MUTATION_TESTS_TO_RUN=" ".join(entry["tests"]),
+        # `make mutation-linux` writes the report where this names it, and the
+        # metadata under MUTATION_MUTANTS_DIR. Both are the paths this
+        # measurement reads back; without them the slice writes its report at
+        # the checkout default and this gate reports it as never measured.
+        MUTATION_STATS_JSON=str(stats),
         MUTATION_MUTANTS_DIR=str(mutants),
         MUTATION_GATE_MUTANTS=str(mutants),
         MUTATION_GATE_STATS=str(stats),
         MUTATION_GATE_SLICE_ID=entry["slice_id"],
     )
     completed = subprocess.run(
-        measure_command(env), cwd=repo, env=child_env, stdin=subprocess.DEVNULL
+        slice_measure_command(env, entry, stats, mutants),
+        cwd=repo,
+        env=child_env,
+        stdin=subprocess.DEVNULL,
     )
     if not stats.is_file():
         sys.stderr.write(
@@ -273,7 +394,87 @@ def measure_slice(repo: Path, entry: dict, env: dict) -> dict | None:
             % (entry["slice_id"], error)
         )
         return None
-    return receipt_counts(report)
+    try:
+        after_carveouts = digest_fn(repo, entry["source"][0])
+    except (GateError, OSError, UnicodeDecodeError, ValueError) as error:
+        sys.stderr.write(
+            "mutation-gate: %s: carve-out registry could not be re-read after run: %s\n"
+            % (entry["slice_id"], error)
+        )
+        return None
+    if after_carveouts != before_carveouts or (
+        planned_carveouts is not None and after_carveouts != planned_carveouts
+    ):
+        sys.stderr.write(
+            "mutation-gate: %s: carve-out entries changed during measurement; it was not measured\n"
+            % entry["slice_id"]
+        )
+        return None
+    declared = declared_total(stats)
+    if declared != report.total:
+        # The report and the metadata are two views of one run. When they
+        # disagree, at least one is incomplete, and an empty view must never
+        # outvote a report that counted mutants.
+        sys.stderr.write(
+            "mutation-gate: %s: the report declares %s mutant(s) and the metadata "
+            "holds %d; it was not measured\n"
+            % (entry["slice_id"], "no total" if declared is None else declared, report.total)
+        )
+        return None
+    if report.total == 0 and completed.returncode != 0:
+        # An empty verdict is the measure command's own word, and a command
+        # that failed cannot give it: a stale or half-written report beside
+        # parseable metadata would otherwise pass as no mutant at all.
+        sys.stderr.write(
+            "mutation-gate: %s: the measure command exited %d; an empty verdict "
+            "it left behind was not confirmed\n"
+            % (entry["slice_id"], completed.returncode)
+        )
+        return None
+    if report.total == 0 and not any(mutants.rglob("*.meta")):
+        # mutmut writes one .meta per module it prepared, empty maps included, so
+        # an empty verdict can only be read from a run that wrote them. A tree
+        # without one is a run that never reached mutmut, whatever its report says.
+        sys.stderr.write(
+            "mutation-gate: %s: the metadata under %s holds no mutmut .meta file; "
+            "it was not measured\n" % (entry["slice_id"], mutants)
+        )
+        return None
+    if report.invalid_carveouts:
+        # The measure command's own gate rejects a row whose hash no longer
+        # matches. Reading its mutants without that verdict would publish a
+        # receipt for a run its own command called unusable.
+        sys.stderr.write(
+            "mutation-gate: %s: %d carve-out(s) in the registry could not be "
+            "verified: %s\n"
+            % (entry["slice_id"], len(report.invalid_carveouts), "; ".join(report.invalid_carveouts))
+        )
+        return None
+    foreign = sorted(
+        path.relative_to(mutants).with_suffix("").as_posix()
+        for path in mutants.rglob("*.meta")
+        if path.relative_to(mutants).with_suffix("").as_posix() != entry["source"][0]
+    )
+    if foreign:
+        # One slice mutates one source. Metadata for another file is another
+        # run's, and counting it here would certify this slice on its work.
+        sys.stderr.write(
+            "mutation-gate: %s: the metadata holds mutants for %s, not only %s; "
+            "it was not measured\n"
+            % (entry["slice_id"], ", ".join(foreign[:3]), entry["source"][0])
+        )
+        return None
+    counts = receipt_counts(report)
+    if completed.returncode != 0 and counts["survived"] == 0 and counts["not_run"] == 0:
+        # Red is the survivors' exit. A failed command with nothing red failed
+        # for another reason, and its mutants are not a measurement.
+        sys.stderr.write(
+            "mutation-gate: %s: the measure command exited %d with no survivor "
+            "and no unrun mutant; it was not measured\n"
+            % (entry["slice_id"], completed.returncode)
+        )
+        return None
+    return counts
 
 
 def begin_run(repo: Path, env: dict) -> str | None:
@@ -408,7 +609,36 @@ def invalidate(repo: Path, reason: str, env: dict) -> None:
     )
 
 
-def run_gate(repo: Path, env: dict) -> int:
+def verify_planned_carveouts(
+    repo: Path,
+    entries: list[dict],
+    env: dict,
+    phase: str,
+    *,
+    digest_fn=slice_carveout_digest,
+) -> bool:
+    """Re-verify every planned slice's carve-out digest (reused and measured);
+    invalidate and return False on drift or read/parse failure."""
+    for entry in entries:
+        try:
+            current_carveouts = digest_fn(repo, entry["source"][0])
+        except GateError as error:
+            reason = "carve-out registry could not be verified %s verdict: %s" % (phase, error)
+            invalidate(repo, reason, env)
+            sys.stderr.write("mutation-gate: %s; the verdict is invalidated\n" % reason)
+            return False
+        if current_carveouts != entry.get("execution_id"):
+            reason = (
+                "carve-out entries changed %s verdict for %s"
+                % (phase, entry["slice_id"])
+            )
+            invalidate(repo, reason, env)
+            sys.stderr.write("mutation-gate: %s; the verdict is invalidated\n" % reason)
+            return False
+    return True
+
+
+def run_gate(repo: Path, env: dict, *, judge_fn=judge) -> int:
     base = base_ref(repo)
     entries = manifest(repo, env)
     with tempfile.NamedTemporaryFile(
@@ -480,7 +710,14 @@ def run_gate(repo: Path, env: dict) -> int:
                 "the verdict is invalidated\n"
             )
             return 2
-        outcome = judge(repo, manifest_path, env)
+        # Verify every planned slice's carve-out digest (reused AND measured)
+        # immediately before AND after judge(): a reused slice skips
+        # _measure_into(), and the store no longer hashes CARVEOUTS globally.
+        if not verify_planned_carveouts(repo, entries, env, "before"):
+            return 2
+        outcome = judge_fn(repo, manifest_path, env)
+        if outcome == 0 and not verify_planned_carveouts(repo, entries, env, "after"):
+            return 2
         if failed and outcome == 0:
             sys.stderr.write(
                 "mutation-gate: a measured slice did not pass but the verdict published a pass\n"
