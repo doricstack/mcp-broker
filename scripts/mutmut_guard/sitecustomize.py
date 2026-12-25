@@ -19,12 +19,19 @@ the broker's own process helpers, so its cleanup cannot stop the upstream it
 started. mutmut looks every reaped pid up among its mutants, so a stray one
 raised `KeyError` and lost the whole slice.
 
+It keeps mutmut's wall timers to running mutants too. mutmut 3.7.0 sends SIGXCPU
+to a mutant's pid when its time is up and never cancels that timer, although the
+OS can hand the pid of a reaped mutant to any new process, so a late timer could
+kill a program that had nothing to do with the run. Upstream fixed it on
+2026-12-14 (pull request 677), after release 3.10.0.
+
 Loaded through `PYTHONPATH` on the mutmut invocation, not into the repository's
 normal test runs: the guard returns immediately unless `MUTMUT_UNLOAD_GUARD=1`.
 """
 
 from __future__ import annotations
 
+import heapq
 import os
 import sys
 from pathlib import Path
@@ -32,6 +39,7 @@ from pathlib import Path
 GUARD_ENV_VAR = "MUTMUT_UNLOAD_GUARD"
 MUTATED_SOURCE_DIRECTORY = "mutants"
 MUTMUT_ENTRY_SUFFIX = os.path.join("mutmut", "__main__.py")
+MUTMUT_TIMER_SUFFIX = os.path.join("mutmut", "threading", "timeout.py")
 
 
 def _mutants_root() -> str:
@@ -78,21 +86,34 @@ def install() -> bool:
     return True
 
 
-def _called_from_mutmut() -> bool:
-    """True when the caller of the patched function is mutmut's run loop."""
-    return sys._getframe(2).f_code.co_filename.endswith(MUTMUT_ENTRY_SUFFIX)
+def _called_from_mutmut(suffix: str = MUTMUT_ENTRY_SUFFIX) -> bool:
+    """True when the caller of the patched function is that file of mutmut."""
+    return sys._getframe(2).f_code.co_filename.endswith(suffix)
 
 
-def keep_wait_to_mutants() -> None:
-    """Make mutmut's `os.wait()` return only the children mutmut forked.
+def _drop_timers(pid: int) -> None:
+    """Forget a reaped mutant's timers, so a later mutant with its pid keeps its own."""
+    timers = sys.modules.get("mutmut.threading.timeout")
+    if timers is None:
+        return
+    with timers._heap_lock:
+        timers._timeout_heap[:] = [entry for entry in timers._timeout_heap if entry[1] != pid]
+        heapq.heapify(timers._timeout_heap)
+
+
+def keep_wait_and_timers_to_mutants() -> None:
+    """Make mutmut wait for, and time out, only the children mutmut forked.
 
     Other callers, including the tests mutmut runs, keep the real behavior. A
     stray child is still reaped here, and its `Popen` owner reads that as
     exited. mutmut waits only while a mutant is running, so an empty record means
     the forks were missed: that wait is left unfiltered and fails loudly instead
-    of discarding mutants.
+    of discarding mutants. A timer that fires for any other pid is told the
+    process is gone, which mutmut already expects, so a mutant whose fork was
+    missed has no wall limit. A timer that fires between the reap and the discard
+    below is still sent; as in the upstream fix, only that instant is open.
     """
-    real_fork, real_wait = os.fork, os.wait
+    real_fork, real_wait, real_kill = os.fork, os.wait, os.kill
     mutants: set[int] = set()
 
     def fork() -> int:
@@ -108,11 +129,17 @@ def keep_wait_to_mutants() -> None:
             pid, status = real_wait()
             if pid in mutants:
                 mutants.discard(pid)
+                _drop_timers(pid)
                 return pid, status
 
-    os.fork, os.wait = fork, wait
+    def kill(pid: int, number: int) -> None:
+        if _called_from_mutmut(MUTMUT_TIMER_SUFFIX) and pid not in mutants:
+            raise ProcessLookupError(pid)
+        real_kill(pid, number)
+
+    os.fork, os.wait, os.kill = fork, wait, kill
 
 
 if os.environ.get(GUARD_ENV_VAR) == "1":
     install()
-    keep_wait_to_mutants()
+    keep_wait_and_timers_to_mutants()
