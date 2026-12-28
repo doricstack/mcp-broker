@@ -1,0 +1,39 @@
+{
+  "schema": "cd-deploy/v1",
+  "repo_type": "mcp_server",
+  "primary_sync": true,
+  "step_timeout_s": 900,
+  "smoke_timeout_s": 60,
+  "push_timeout_s": 600,
+  "build_and_sync_steps": {
+    "all": [
+      "make runtime-layout"
+    ]
+  },
+  "bounce_strategy": "graceful_restart",
+  "bounce_steps": {
+    "linux": [
+      "systemctl --user restart mcp-broker.service && make broker-wait"
+    ],
+    "darwin": [
+      "make launchagent-load"
+    ]
+  },
+  "attached_surface_policy": {
+    "never_kill_self_tui": true,
+    "reload_command": ""
+  },
+  "live_smoke_checks": {
+    "all": [
+      "make broker-status"
+    ]
+  },
+  "rollback_strategy": "pr_revert_and_redeploy",
+  "peer_relay": {
+    "enabled": true,
+    "targets": [
+      "mac",
+      "windows-wsl"
+    ]
+  }
+}
